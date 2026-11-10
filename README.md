@@ -62,7 +62,10 @@ src/     plo5.h plo5.c   engine library
          gui.c quiz.c    Win32 GUI + equity quiz
          web.c           local web server + JSON API (plo5web)
 web/     React web UI (no build step; served by plo5web)
-tests/   tests.c         unit tests
+         machines.js     the UI's state machines (pure, unit-tested)
+         app.js          components: rendering + I/O on top of them
+tests/   tests.c         engine unit tests
+         web/            state-machine unit tests (node --test)
 rplo5/                   R package (src/ holds a copy of the engine)
 ```
 
@@ -76,6 +79,9 @@ rplo5/                   R package (src/ holds a copy of the engine)
 - **gcc / clang (incl. Rtools):** `make`, `make gui`, `make web`,
   `make test`, `make bench`. Binaries target generic x64 by default;
   `make NATIVE=1` tunes for (and restricts to) the build machine.
+- **Web UI logic:** `make test-web` (or `node --test
+  tests/web/machines.test.js`) runs the state-machine tests. Needs only
+  Node 18+; the UI itself still has no build step or dependencies.
 
 Both GUIs embed `assets/plo5.manifest`, which declares proper per-monitor
 DPI awareness. Without it, Windows can silently compatibility-shim the
@@ -191,9 +197,48 @@ No Node or build step: `web/` contains a plain React 18 app (vendored
 UMD bundles + [htm](https://github.com/developit/htm) instead of JSX)
 served by a small Winsock HTTP server in `src/web.c`, which also exposes
 the engine as a JSON API (`/api/equity`, `/api/lookup`, `/api/rankof`,
-`/api/findeq`, `/api/random`, `/api/status`) — usable from any language,
-not just the bundled UI. Socket I/O is threaded; engine calls are
-serialized internally.
+`/api/findeq`, `/api/random`, `/api/sprquiz`, `/api/status`) — usable
+from any language, not just the bundled UI. Socket I/O is threaded;
+engine calls are serialized internally.
+
+Every API failure is HTTP 400 with the same shape:
+`{"error": "duplicate card", "code": "PLO5_ERR_DUP"}`. `error` is text
+for people; `code` is stable and meant for programs — the engine's own
+identifier (`plo5_err_name()`: `PLO5_ERR_RANKS`, `PLO5_ERR_BOARD`, …),
+`BAD_REQUEST` for malformed parameters, or `BOARDS_MIXED` for a double
+board with exactly one board set.
+
+### State machines
+
+Anything the UI can be "in the middle of" is a named state with a
+transition table in `web/machines.js`, not a combination of flags:
+
+| machine | states | what it governs |
+|---|---|---|
+| `remote` | idle · loading · ready · failed | one request/response slot: equity calculation, engine status, pct→hand lookup, equity→hand finder. Keeps the last good answer and the request it belongs to, so "current or out of date?" is a comparison. |
+| `cardEntry` | idle · awaitingSuit | the two-key card shortcut (`A` then `H`) |
+| `equityQuiz` | thinking · waiting · revealed · failed | a quiz question; the guess is scored once, on entering `revealed` |
+| `sprQuiz` | dealing · answering · revealed · failed | a stack-off question |
+| `table` | reducer + invariants | players, both boards, dead cards and the cursor change in one step; `tableInvariants()` lists what must always hold (no card in two places, cursor on a real slot, …) |
+
+The file is pure (no React, DOM or network), so it runs under Node for
+tests and in the browser unchanged. `PLO5Machines.describe()` returns
+the tables as data. For debugging, scripting and UI tests the page
+exposes its state without scraping pixels:
+
+- `PLO5.getState()` in the console — table, validation result, the
+  pending request, every machine's current state;
+- attributes on the root element: `data-calc` (`empty`, `blocked`,
+  `loading`, `fresh`, `stale`, `failed`), `data-blocked` (why it cannot
+  calculate: `hand-incomplete`, `board-incomplete`, `range-empty`,
+  `filter-empty`, `ranks-missing`, `boards-mixed`, …), `data-dist`,
+  `data-double`; `data-state` on each quiz and tool row;
+  `data-slot="p0:2"` / `data-card="Ah"` on card slots.
+
+The desktop apps follow the same model in C: `req_kind` and `ui_status`
+in `src/gui.c`, `quiz_phase` in `src/quiz.c`. Results remember the
+inputs they were computed for, so an answer that arrives after you
+changed something is shown dimmed as out of date, never as current.
 
 ## Stack-off thresholds (plo5spr.exe)
 
@@ -241,7 +286,14 @@ plo5_board_ranks_build / plo5_board_ranks_state                      /* postflop
 plo5_hand_percentile_on(cards, board, nb)   /* hand -> pct (board-aware) */
 plo5_percentile_hand_on(pct, board, nb, out)/* pct -> hand (board-aware) */
 plo5_chain_rank_build / plo5_chain_state / plo5_chain_hand_percentile /* chained ranges */
+plo5_dist_for(double_board, nboard1, nboard2) /* which distribution applies */
+plo5_err_name(rc)                             /* "PLO5_ERR_RANKS", ... */
 ```
+
+`plo5_dist_for` is the single answer to "which strength distribution do
+percentiles refer to for this board state" (preflop table, one board,
+two boards, or none yet) — the engine and every front end use it rather
+than re-deriving it from board lengths.
 
 `plo5_player` is fixed cards, random, or a `{lo, hi}` percentile band. A
 range player can also set `chain_n` (0–2) with `chain_lo/chain_hi[2]` to

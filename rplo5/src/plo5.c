@@ -1323,6 +1323,9 @@ int plo5_chain_percentile_hand(int slot, double pct, int out[5])
 /* Simulation                                                          */
 /* ------------------------------------------------------------------ */
 
+/* range source beyond the shared plo5_dist tables */
+enum { SRC_CHAIN = PLO5_DIST_BOARDS2 + 1 };
+
 typedef struct {
     int      nplayers;
     int      nboard;                 /* known board cards */
@@ -1334,8 +1337,9 @@ typedef struct {
     int      ptype[PLO5_MAX_PLAYERS];
     double   plo_[PLO5_MAX_PLAYERS], phi_[PLO5_MAX_PLAYERS];
     uint32_t rlo[PLO5_MAX_PLAYERS], rhi[PLO5_MAX_PLAYERS]; /* range slice */
-    int      psrc[PLO5_MAX_PLAYERS]; /* per-player: 0 preflop, 1 board,
-                                         2 two-board, 3 this player's chain */
+    int      psrc[PLO5_MAX_PLAYERS]; /* per-player range source: a
+                                         plo5_dist, or SRC_CHAIN for this
+                                         player's own chained ranking */
     int      nrand, nrange;
     int      avail[52];
     int      navail;
@@ -1477,9 +1481,10 @@ static void run_mc(worker_t *w)
             int tries = 0;
             for (;;) {
                 uint32_t ix = st->rlo[p] + rng_below(&rng, span);
-                const uint8_t *cd = st->psrc[p] == 3 ? g_chain[p].cards[ix] :
-                                    st->psrc[p] == 2 ? g_bt2_cards[ix] :
-                                    st->psrc[p] == 1 ? g_bt_cards[ix] :
+                const uint8_t *cd =
+                    st->psrc[p] == SRC_CHAIN         ? g_chain[p].cards[ix] :
+                    st->psrc[p] == PLO5_DIST_BOARDS2 ? g_bt2_cards[ix] :
+                    st->psrc[p] == PLO5_DIST_BOARD   ? g_bt_cards[ix] :
                                                        g_rk_cards[ix];
                 uint64_t m = (1ull << cd[0]) | (1ull << cd[1]) | (1ull << cd[2]) |
                              (1ull << cd[3]) | (1ull << cd[4]);
@@ -1759,33 +1764,30 @@ static int equity_core(const plo5_player *players, int nplayers,
                 !(!db && players[p].chain_n > 0 && nboard >= 3))
                 need_shared = 1;
 
-        int shared_src = 0;
+        int shared_src = PLO5_DIST_PREFLOP;
         uint32_t shared_n = 0;
         if (need_shared) {
-            if (db) {
-                if (nboard == 0 && st.nboard2 == 0) {
-                    if (!g_rk_cards) return PLO5_ERR_RANKS;
-                    shared_src = 0;
-                    shared_n = NCOMBO;
-                } else if (nboard >= 3 && st.nboard2 >= 3) {
-                    int rc2 = plo5_board_ranks_build2(board, nboard, board2,
-                            st.nboard2, 0, nthreads, NULL, NULL);
-                    if (rc2 != PLO5_OK) return rc2;
-                    shared_src = 2;
-                    shared_n = g_bt2_n;
-                } else {
-                    return PLO5_ERR_RANKS;
-                }
-            } else if (nboard > 0) {
-                int rc2 = plo5_board_ranks_build(board, nboard, 0, nthreads,
-                        NULL, NULL);
-                if (rc2 != PLO5_OK) return rc2;
-                shared_src = 1;
-                shared_n = g_bt_n;
-            } else {
+            int rc2;
+            shared_src = plo5_dist_for(db, nboard, st.nboard2);
+            switch (shared_src) {
+            case PLO5_DIST_PREFLOP:
                 if (!g_rk_cards) return PLO5_ERR_RANKS;
-                shared_src = 0;
                 shared_n = NCOMBO;
+                break;
+            case PLO5_DIST_BOARD:
+                rc2 = plo5_board_ranks_build(board, nboard, 0, nthreads,
+                                             NULL, NULL);
+                if (rc2 != PLO5_OK) return rc2;
+                shared_n = g_bt_n;
+                break;
+            case PLO5_DIST_BOARDS2:
+                rc2 = plo5_board_ranks_build2(board, nboard, board2,
+                        st.nboard2, 0, nthreads, NULL, NULL);
+                if (rc2 != PLO5_OK) return rc2;
+                shared_n = g_bt2_n;
+                break;
+            default:    /* double board with exactly one board set */
+                return PLO5_ERR_RANKS;
             }
         }
 
@@ -1798,7 +1800,7 @@ static int equity_core(const plo5_player *players, int nplayers,
                         players[p].chain_n, players[p].chain_lo,
                         players[p].chain_hi, 0, nthreads, NULL, NULL);
                 if (rc2 != PLO5_OK) return rc2;
-                st.psrc[p] = 3;
+                st.psrc[p] = SRC_CHAIN;
                 table_n = g_chain[p].n;
             } else {
                 st.psrc[p] = shared_src;
@@ -1982,6 +1984,37 @@ void plo5_card_str(int id, char out[3])
     out[0] = RANK_CH[id >> 2];
     out[1] = SUIT_CH[id & 3];
     out[2] = 0;
+}
+
+const char *plo5_err_name(int rc)
+{
+    switch (rc) {
+    case PLO5_OK:          return "PLO5_OK";
+    case PLO5_ERR_PLAYERS: return "PLO5_ERR_PLAYERS";
+    case PLO5_ERR_BOARD:   return "PLO5_ERR_BOARD";
+    case PLO5_ERR_CARD:    return "PLO5_ERR_CARD";
+    case PLO5_ERR_DUP:     return "PLO5_ERR_DUP";
+    case PLO5_ERR_DECK:    return "PLO5_ERR_DECK";
+    case PLO5_ERR_TRIALS:  return "PLO5_ERR_TRIALS";
+    case PLO5_ERR_ARG:     return "PLO5_ERR_ARG";
+    case PLO5_ERR_RANKS:   return "PLO5_ERR_RANKS";
+    case PLO5_ERR_IO:      return "PLO5_ERR_IO";
+    case PLO5_ERR_RANGE:   return "PLO5_ERR_RANGE";
+    default:               return "PLO5_ERR_UNKNOWN";
+    }
+}
+
+plo5_dist plo5_dist_for(int double_board, int nboard1, int nboard2)
+{
+    int ok1 = nboard1 == 0 || (nboard1 >= 3 && nboard1 <= 5);
+    if (!double_board)
+        return !ok1 ? PLO5_DIST_NONE
+             : nboard1 == 0 ? PLO5_DIST_PREFLOP : PLO5_DIST_BOARD;
+    int ok2 = nboard2 == 0 || (nboard2 >= 3 && nboard2 <= 5);
+    if (!ok1 || !ok2) return PLO5_DIST_NONE;
+    if (nboard1 == 0 && nboard2 == 0) return PLO5_DIST_PREFLOP;
+    if (nboard1 > 0 && nboard2 > 0) return PLO5_DIST_BOARDS2;
+    return PLO5_DIST_NONE;
 }
 
 const char *plo5_category_name(int cat)

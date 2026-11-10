@@ -80,18 +80,31 @@ static void make_fonts(void)
 /* Quiz state                                                          */
 /* ------------------------------------------------------------------ */
 
+/* Where a question stands (the web UI's equityQuiz machine, see
+ * web/machines.js, is the same thing):
+ *
+ *   Q_THINKING --Enter--> Q_WAITING --truth arrives--> Q_REVEALED
+ *   Q_THINKING --Enter, truth already in-----------> Q_REVEALED
+ *   Q_THINKING | Q_WAITING --truth failed----------> Q_FAILED
+ *   any --Enter (except THINKING) / settings--> Q_THINKING (next question)
+ *
+ * The true equity is computed in the background from the moment the
+ * question is dealt; g_have_truth says whether it has arrived. A guess
+ * is scored exactly once, on entering Q_REVEALED (see reveal()). */
+typedef enum { Q_THINKING, Q_WAITING, Q_REVEALED, Q_FAILED } quiz_phase;
+
 static int    g_hero[5], g_flop[3], g_flop2[3], g_nopp = 2;
 static int    g_nopp_sel = 0;           /* 0 = random, 1..5 = fixed */
 static int    g_db = 0;                 /* double board split pot */
 static int    g_qnum = 0;
-static int    g_phase = 0;              /* 0 = thinking, 1 = reveal */
-static double g_guess = -1;
+static quiz_phase g_phase = Q_THINKING;
+static double g_guess = -1;             /* the submitted estimate, percent */
 static int    g_answered = 0;
-static double g_err_sum = 0, g_err_last = 0, g_err_best = 1e9, g_err_worst = 0;
+static double g_err_sum = 0, g_err_best = 1e9, g_err_worst = 0;
 
-static plo5_result g_qres;
-static int      g_res_ready = 0, g_pct_ready = 0;
-static double   g_hero_pct = -1;
+static plo5_result g_qres;              /* the truth, valid if g_have_truth */
+static int      g_have_truth = 0;
+static double   g_hero_pct = -1;        /* -1 = not known (yet) */
 static unsigned g_gen = 0;
 static wchar_t  g_hintw[96];
 
@@ -140,8 +153,9 @@ static DWORD WINAPI worker(LPVOID unused)
         EnterCriticalSection(&g_cs);
         if (rq.gen == g_gen && rc == PLO5_OK) g_wres = r;
         LeaveCriticalSection(&g_cs);
-        if (rc == PLO5_OK)
-            PostMessage(g_hwnd, WM_APP_EQ, (WPARAM)rq.gen, 0);
+        /* report failures too: the UI must not wait for a truth that
+         * will never come */
+        PostMessage(g_hwnd, WM_APP_EQ, (WPARAM)rq.gen, (LPARAM)rc);
 
         /* percentile of the hero hand on this flop / both flops (~1-4 s) */
         int prc = rq.db
@@ -179,9 +193,9 @@ static void new_question(void)
     }
     g_nopp = g_nopp_sel ? g_nopp_sel : 1 + rnd_below(5);
     g_qnum++;
-    g_phase = 0;
+    g_phase = Q_THINKING;
     g_guess = -1;
-    g_res_ready = g_pct_ready = 0;
+    g_have_truth = 0;
     g_hero_pct = -1;
     g_hintw[0] = 0;
     SetWindowTextW(g_edit, L"");
@@ -201,6 +215,18 @@ static void new_question(void)
     InvalidateRect(g_hwnd, NULL, FALSE);
 }
 
+/* guess + truth are both in: score the guess (the only place that does) */
+static void reveal(void)
+{
+    double err = g_guess - g_qres.equity[0] * 100.0;
+    if (err < 0) err = -err;
+    g_answered++;
+    g_err_sum += err;
+    if (err < g_err_best) g_err_best = err;
+    if (err > g_err_worst) g_err_worst = err;
+    g_phase = Q_REVEALED;
+}
+
 static void submit_guess(void)
 {
     wchar_t txt[32];
@@ -212,24 +238,16 @@ static void submit_guess(void)
         return;
     }
     g_guess = v;
-    g_phase = 1;
     g_hintw[0] = 0;
-    if (g_res_ready) {
-        double err = v - g_qres.equity[0] * 100.0;
-        if (err < 0) err = -err;
-        g_answered++;
-        g_err_sum += err;
-        g_err_last = err;
-        if (err < g_err_best) g_err_best = err;
-        if (err > g_err_worst) g_err_worst = err;
-    }
+    if (g_have_truth) reveal();
+    else g_phase = Q_WAITING;
     SetFocus(g_hwnd);
     InvalidateRect(g_hwnd, NULL, FALSE);
 }
 
 static void do_enter(void)
 {
-    if (g_phase == 0) submit_guess();
+    if (g_phase == Q_THINKING) submit_guess();
     else new_question();
 }
 
@@ -361,10 +379,10 @@ static void draw_all(HDC dc, int W, int H)
 
     /* flop(s) + opponents */
     if (g_db)
-        swprintf(t, 192, L"FLOP A — vs %d random opponent%s · each board "
+        swprintf(t, 192, L"FLOP A — vs %d random opponent%ls · each board "
                  L"pays half", g_nopp, g_nopp == 1 ? L"" : L"s");
     else
-        swprintf(t, 192, L"FLOP — vs %d random opponent%s (full range)",
+        swprintf(t, 192, L"FLOP — vs %d random opponent%ls (full range)",
                  g_nopp, g_nopp == 1 ? L"" : L"s");
     RECT l2 = { 0, S(184), W, S(204) };
     dtext(dc, &l2, t, C_TXT_SOFT, g_f_lbl, DT_MID);
@@ -384,11 +402,12 @@ static void draw_all(HDC dc, int W, int H)
 
     /* submit / next button */
     COLORREF bb = g_btn_hot ? C_HOT : C_CARD;
-    int active = g_phase == 0 || g_res_ready;
-    rrect(dc, &g_btn_r, g_phase == 0 ? C_SEL : bb,
-          g_phase == 0 ? C_SEL : C_BORDER, 1);
-    dtext(dc, &g_btn_r, g_phase == 0 ? L"Submit" : L"Next hand",
-          g_phase == 0 ? RGB(255, 255, 255) : (active ? C_TXT : C_TXT_DIM),
+    int thinking = g_phase == Q_THINKING;
+    rrect(dc, &g_btn_r, thinking ? C_SEL : bb,
+          thinking ? C_SEL : C_BORDER, 1);
+    dtext(dc, &g_btn_r, thinking ? L"Submit" : L"Next hand",
+          thinking ? RGB(255, 255, 255)
+                   : (g_phase == Q_WAITING ? C_TXT_DIM : C_TXT),
           g_f_ui, DT_MID);
 
     if (g_hintw[0]) {
@@ -398,11 +417,15 @@ static void draw_all(HDC dc, int W, int H)
 
     /* reveal */
     int yrv = g_db ? 462 : 368;
-    if (g_phase == 1) {
-        if (!g_res_ready) {
+    if (g_phase != Q_THINKING) {
+        if (g_phase == Q_WAITING) {
             RECT wr = { 0, S(yrv + 4), W, S(yrv + 34) };
             dtext(dc, &wr, L"computing…", C_SEL, g_f_ui, DT_MID);
-        } else {
+        } else if (g_phase == Q_FAILED) {
+            RECT wr = { 0, S(yrv + 4), W, S(yrv + 34) };
+            dtext(dc, &wr, L"Could not compute the equity for this hand — "
+                  L"press Enter for the next one", C_BAD, g_f_ui, DT_MID);
+        } else {                        /* Q_REVEALED */
             double eq = g_qres.equity[0] * 100.0;
             double err = g_guess - eq;
             double aerr = err < 0 ? -err : err;
@@ -430,21 +453,21 @@ static void draw_all(HDC dc, int W, int H)
             RECT er = { 0, S(yrv + 54), W, S(yrv + 90) };
             dtext(dc, &er, t, C_TXT, g_f_big, DT_MID);
 
-            swprintf(t, 192, L"you said %.1f — error %.1fpp (%s)",
+            swprintf(t, 192, L"you said %.1f — error %.1fpp (%ls)",
                      g_guess, aerr, grade);
             RECT gr = { 0, S(yrv + 92), W, S(yrv + 116) };
             dtext(dc, &gr, t, gc, g_f_ui, DT_MID);
 
             const wchar_t *wl = g_db ? L"scoop" : L"win";
-            if (g_pct_ready && g_hero_pct >= 0)
+            if (g_hero_pct >= 0)
                 swprintf(t, 192,
-                         L"%s %.1f%% · tie %.1f%% · your hand is the %.0fth "
-                         L"percentile holding %s",
+                         L"%ls %.1f%% · tie %.1f%% · your hand is the %.0fth "
+                         L"percentile holding %ls",
                          wl, g_qres.win[0] * 100.0, g_qres.tie[0] * 100.0,
                          g_hero_pct,
                          g_db ? L"across both flops" : L"on this flop");
             else
-                swprintf(t, 192, L"%s %.1f%% · tie %.1f%%",
+                swprintf(t, 192, L"%ls %.1f%% · tie %.1f%%",
                          wl, g_qres.win[0] * 100.0, g_qres.tie[0] * 100.0);
             RECT wr2 = { 0, S(yrv + 118), W, S(yrv + 140) };
             dtext(dc, &wr2, t, C_TXT_SOFT, g_f_sm, DT_MID);
@@ -516,17 +539,14 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_APP_EQ:
         EnterCriticalSection(&g_cs);
         if ((unsigned)w == g_gen) {
-            g_qres = g_wres;
-            g_res_ready = 1;
-            /* guess was submitted before the result arrived */
-            if (g_phase == 1 && g_guess >= 0) {
-                double err = g_guess - g_qres.equity[0] * 100.0;
-                if (err < 0) err = -err;
-                g_answered++;
-                g_err_sum += err;
-                g_err_last = err;
-                if (err < g_err_best) g_err_best = err;
-                if (err > g_err_worst) g_err_worst = err;
+            if ((int)l != PLO5_OK) {
+                if (g_phase == Q_THINKING || g_phase == Q_WAITING)
+                    g_phase = Q_FAILED;
+            } else {
+                g_qres = g_wres;
+                g_have_truth = 1;
+                /* the guess was submitted before the truth arrived */
+                if (g_phase == Q_WAITING) reveal();
             }
         }
         LeaveCriticalSection(&g_cs);
@@ -534,10 +554,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     case WM_APP_PCT:
         EnterCriticalSection(&g_cs);
-        if ((unsigned)w == g_gen) {
-            g_hero_pct = g_wpct;
-            g_pct_ready = 1;
-        }
+        if ((unsigned)w == g_gen) g_hero_pct = g_wpct;
         LeaveCriticalSection(&g_cs);
         InvalidateRect(h, NULL, FALSE);
         return 0;

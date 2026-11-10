@@ -254,12 +254,27 @@ static void respond_json(SOCKET c, int code, sb_t *sb)
     sb_free(sb);
 }
 
-static void json_error(SOCKET c, const char *msg)
+/* Every API failure has the same shape: {"error": text, "code": id}.
+ * `error` is for people; `code` is stable and meant for programs —
+ * "BAD_REQUEST" for malformed parameters, "BOARDS_MIXED" for a double
+ * board with exactly one board set, or the engine's own identifier
+ * (plo5_err_name: "PLO5_ERR_RANKS", "PLO5_ERR_DUP", ...). */
+static void json_error(SOCKET c, const char *code, const char *msg)
 {
     sb_t sb;
     sb_init(&sb);
-    sb_printf(&sb, "{\"error\":\"%s\"}", msg);
+    sb_printf(&sb, "{\"error\":\"%s\",\"code\":\"%s\"}", msg, code);
     respond_json(c, 400, &sb);
+}
+
+static void bad_request(SOCKET c, const char *msg)
+{
+    json_error(c, "BAD_REQUEST", msg);
+}
+
+static void engine_error(SOCKET c, int rc)
+{
+    json_error(c, plo5_err_name(rc), err_str(rc));
 }
 
 /* ------------------------------------------------------------------ */
@@ -390,6 +405,9 @@ static void serve_static(SOCKET c, const char *urlpath)
 
 /* ------------------------------------------------------------------ */
 /* API handlers                                                        */
+/*                                                                     */
+/* All GET, all JSON. Success is HTTP 200 with the payload; failure is  */
+/* HTTP 400 with {"error": text, "code": id} (see json_error).          */
 /* ------------------------------------------------------------------ */
 
 #define sb_lit(s, lit) sb_put(s, lit, strlen(lit))
@@ -408,7 +426,7 @@ static void api_equity(SOCKET c, const char *q)
 {
     char pspec[512], bstr[64], b2str[64], dstr[64];
     if (!qget(q, "players", pspec, sizeof pspec) || !pspec[0]) {
-        json_error(c, "players parameter required");
+        bad_request(c, "players parameter required");
         return;
     }
     qget(q, "board", bstr, sizeof bstr);
@@ -419,9 +437,9 @@ static void api_equity(SOCKET c, const char *q)
     int np = 0;
     char *tok, *ctx = NULL;
     for (tok = strtok_s(pspec, ",", &ctx); tok; tok = strtok_s(NULL, ",", &ctx)) {
-        if (np >= PLO5_MAX_PLAYERS) { json_error(c, "too many players"); return; }
+        if (np >= PLO5_MAX_PLAYERS) { bad_request(c, "too many players"); return; }
         if (parse_player(tok, &pl[np]) != 0) {
-            json_error(c, "cannot parse a player spec");
+            bad_request(c, "cannot parse a player spec");
             return;
         }
         np++;
@@ -432,7 +450,7 @@ static void api_equity(SOCKET c, const char *q)
     int nb2 = parse_cards(b2str, board2, 5);
     int dead[20];
     int nd = parse_cards(dstr, dead, 20);
-    if (nb < 0 || nb2 < 0 || nd < 0) { json_error(c, "bad card list"); return; }
+    if (nb < 0 || nb2 < 0 || nd < 0) { bad_request(c, "bad card list"); return; }
 
     int dbl = (int)qnum(q, "double", 0) || nb2 > 0;
     uint64_t trials = (uint64_t)qnum(q, "trials", 1000000);
@@ -444,11 +462,14 @@ static void api_equity(SOCKET c, const char *q)
         seed = (uint64_t)qc.QuadPart;
     }
 
+    /* which distribution percentiles refer to for these board(s) */
+    plo5_dist dist = plo5_dist_for(dbl, nb, nb2);
+
     /* optionally (re)build board rankings so percentiles come back filled */
     if ((int)qnum(q, "buildranks", 0)) {
-        if (dbl && nb >= 3 && nb2 >= 3)
+        if (dist == PLO5_DIST_BOARDS2)
             plo5_board_ranks_build2(board, nb, board2, nb2, 100, g_ncpu, NULL, NULL);
-        else if (!dbl && nb >= 3)
+        else if (dist == PLO5_DIST_BOARD)
             plo5_board_ranks_build(board, nb, 100, g_ncpu, NULL, NULL);
     }
 
@@ -460,7 +481,7 @@ static void api_equity(SOCKET c, const char *q)
         : plo5_equity2(pl, np, board, nb, dead, nd,
                        trials, maxen, seed, g_ncpu, &r);
     double ms = now_ms() - t0;
-    if (rc != PLO5_OK) { json_error(c, err_str(rc)); return; }
+    if (rc != PLO5_OK) { engine_error(c, rc); return; }
 
     sb_t sb;
     sb_init(&sb);
@@ -492,13 +513,18 @@ static void api_equity(SOCKET c, const char *q)
     for (int p = 0; p < np; p++) {
         double pc = -1;
         if (pl[p].type == PLO5_P_FIXED) {
-            if (dbl) {
-                if (nb >= 3 && nb2 >= 3)
-                    pc = plo5_hand_percentile_2b(pl[p].cards, board, nb, board2, nb2);
-                else if (nb == 0 && nb2 == 0)
-                    pc = plo5_hand_percentile(pl[p].cards);
-            } else {
+            switch (dist) {
+            case PLO5_DIST_BOARDS2:
+                pc = plo5_hand_percentile_2b(pl[p].cards, board, nb, board2, nb2);
+                break;
+            case PLO5_DIST_BOARD:
                 pc = plo5_hand_percentile_on(pl[p].cards, board, nb);
+                break;
+            case PLO5_DIST_PREFLOP:
+                pc = plo5_hand_percentile(pl[p].cards);
+                break;
+            default:                /* double board, one board empty */
+                break;
             }
         }
         if (pc >= 0) sb_printf(&sb, "%s%.1f", p ? "," : "", pc);
@@ -518,7 +544,7 @@ static void api_lookup(SOCKET c, const char *q)
     int board[5], board2[5];
     int nb = parse_cards(bstr, board, 5);
     int nb2 = parse_cards(b2str, board2, 5);
-    if (nb < 0 || nb2 < 0) { json_error(c, "bad card list"); return; }
+    if (nb < 0 || nb2 < 0) { bad_request(c, "bad card list"); return; }
 
     int h[5], rc;
     const char *street;
@@ -536,7 +562,7 @@ static void api_lookup(SOCKET c, const char *q)
         rc = plo5_percentile_hand(pct, h);
         street = "preflop";
     }
-    if (rc != PLO5_OK) { json_error(c, err_str(rc)); return; }
+    if (rc != PLO5_OK) { engine_error(c, rc); return; }
 
     /* sort descending for display */
     for (int i = 1; i < 5; i++) {
@@ -556,14 +582,14 @@ static void api_lookup(SOCKET c, const char *q)
 static void api_rankof(SOCKET c, const char *q)
 {
     char hstr[32], bstr[64], b2str[64];
-    if (!qget(q, "hand", hstr, sizeof hstr)) { json_error(c, "hand required"); return; }
+    if (!qget(q, "hand", hstr, sizeof hstr)) { bad_request(c, "hand required"); return; }
     qget(q, "board", bstr, sizeof bstr);
     qget(q, "board2", b2str, sizeof b2str);
     int h[5], board[5], board2[5];
-    if (parse_cards(hstr, h, 5) != 5) { json_error(c, "bad hand"); return; }
+    if (parse_cards(hstr, h, 5) != 5) { bad_request(c, "bad hand"); return; }
     int nb = parse_cards(bstr, board, 5);
     int nb2 = parse_cards(b2str, board2, 5);
-    if (nb < 0 || nb2 < 0) { json_error(c, "bad card list"); return; }
+    if (nb < 0 || nb2 < 0) { bad_request(c, "bad card list"); return; }
 
     double pc;
     if (nb >= 3 && nb2 >= 3) {
@@ -575,7 +601,7 @@ static void api_rankof(SOCKET c, const char *q)
     } else {
         pc = plo5_hand_percentile(h);
     }
-    if (pc < 0) { json_error(c, "percentile unavailable (table missing or card conflict)"); return; }
+    if (pc < 0) { bad_request(c, "percentile unavailable (table missing or card conflict)"); return; }
     sb_t sb;
     sb_init(&sb);
     sb_printf(&sb, "{\"pct\":%.2f}", pc);
@@ -594,17 +620,32 @@ static void api_findeq(SOCKET c, const char *q)
     int board[5], board2[5];
     int nb = parse_cards(bstr, board, 5);
     int nb2 = parse_cards(b2str, board2, 5);
-    if (nb < 0 || nb2 < 0) { json_error(c, "bad card list"); return; }
+    if (nb < 0 || nb2 < 0) { bad_request(c, "bad card list"); return; }
     int dbl = (int)qnum(q, "double", 0) || nb2 > 0;
 
+    /* the search walks one strength distribution; there is none while a
+     * board is incomplete or only one of two boards is set */
+    plo5_dist dist = plo5_dist_for(dbl, nb, nb2);
     int rc = PLO5_OK;
-    if (dbl && nb >= 3 && nb2 >= 3)
+    switch (dist) {
+    case PLO5_DIST_BOARDS2:
         rc = plo5_board_ranks_build2(board, nb, board2, nb2, 100, g_ncpu, NULL, NULL);
-    else if (!dbl && nb >= 3)
+        break;
+    case PLO5_DIST_BOARD:
         rc = plo5_board_ranks_build(board, nb, 100, g_ncpu, NULL, NULL);
-    else if (!plo5_ranks_loaded())
-        rc = PLO5_ERR_RANKS;
-    if (rc != PLO5_OK) { json_error(c, err_str(rc)); return; }
+        break;
+    case PLO5_DIST_PREFLOP:
+        if (!plo5_ranks_loaded()) rc = PLO5_ERR_RANKS;
+        break;
+    default:
+        if (nb == 1 || nb == 2 || nb2 == 1 || nb2 == 2)
+            engine_error(c, PLO5_ERR_BOARD);
+        else
+            json_error(c, "BOARDS_MIXED",
+                       "double board: set both boards (or neither)");
+        return;
+    }
+    if (rc != PLO5_OK) { engine_error(c, rc); return; }
 
     int hand[5] = { -1, -1, -1, -1, -1 };
     double eq = -1, lo = 0, hi = 100;
@@ -614,11 +655,12 @@ static void api_findeq(SOCKET c, const char *q)
     pl[1].type = PLO5_P_RANDOM;
     for (int it = 0; it < 12; it++) {
         double mid = (lo + hi) * 0.5;
-        int rc2 = dbl && nb >= 3
+        int rc2 = dist == PLO5_DIST_BOARDS2
             ? plo5_percentile_hand_2b(mid, board, nb, board2, nb2, hand)
-            : plo5_percentile_hand_on(mid, nb >= 3 ? board : NULL,
-                                      nb >= 3 ? nb : 0, hand);
-        if (rc2 != PLO5_OK) { json_error(c, err_str(rc2)); return; }
+            : dist == PLO5_DIST_BOARD
+            ? plo5_percentile_hand_on(mid, board, nb, hand)
+            : plo5_percentile_hand(mid, hand);
+        if (rc2 != PLO5_OK) { engine_error(c, rc2); return; }
         memcpy(pl[0].cards, hand, sizeof hand);
         plo5_result rr;
         rc2 = dbl
@@ -626,7 +668,7 @@ static void api_findeq(SOCKET c, const char *q)
                              200000, 0, 777u + (unsigned)it, g_ncpu, &rr)
             : plo5_equity2(pl, 2, board, nb, NULL, 0,
                            200000, 0, 777u + (unsigned)it, g_ncpu, &rr);
-        if (rc2 != PLO5_OK) { json_error(c, err_str(rc2)); return; }
+        if (rc2 != PLO5_OK) { engine_error(c, rc2); return; }
         eq = rr.equity[0];
         if (fabs(eq - target) < 0.004) break;
         if (eq < target) lo = mid; else hi = mid;
@@ -653,12 +695,12 @@ static void api_random(SOCKET c, const char *q)
     int street = (int)qnum(q, "street", 3);
     int count = (int)qnum(q, "count", 1);
     if (street < 3 || street > 5 || count < 1 || count > 2) {
-        json_error(c, "bad street/count");
+        bad_request(c, "bad street/count");
         return;
     }
     int used[40];
     int nu = parse_cards(ustr, used, 40);
-    if (nu < 0) { json_error(c, "bad used list"); return; }
+    if (nu < 0) { bad_request(c, "bad used list"); return; }
 
     uint64_t mask = 0;
     for (int i = 0; i < nu; i++) mask |= 1ull << used[i];
@@ -666,7 +708,7 @@ static void api_random(SOCKET c, const char *q)
     for (int cd = 0; cd < 52; cd++)
         if (!(mask >> cd & 1)) pool[n++] = cd;
     int need = street * count;
-    if (n < need) { json_error(c, "not enough cards"); return; }
+    if (n < need) { bad_request(c, "not enough cards"); return; }
 
     LARGE_INTEGER qc;
     QueryPerformanceCounter(&qc);
@@ -698,19 +740,19 @@ static void api_sprquiz(SOCKET c, const char *q)
     qget(q, "board", bstr, sizeof bstr);
     int board[5];
     int nb = parse_cards(bstr, board, 5);
-    if (nb < 3) { json_error(c, "board (3-5 cards) required"); return; }
+    if (nb < 3) { bad_request(c, "board (3-5 cards) required"); return; }
     double spr = qnum(q, "spr", 5);
     int nopp = (int)qnum(q, "opp", 1);
     double offset = qnum(q, "offset", 5) / 100.0;
     double pot = qnum(q, "pot", 10);
     uint64_t trials = (uint64_t)qnum(q, "trials", 60000);
     if (spr <= 0 || nopp < 1 || nopp > PLO5_MAX_PLAYERS - 1 || pot <= 0) {
-        json_error(c, "bad spr/opp/pot");
+        bad_request(c, "bad spr/opp/pot");
         return;
     }
 
     int rc = plo5_board_ranks_build(board, nb, 100, g_ncpu, NULL, NULL);
-    if (rc != PLO5_OK) { json_error(c, err_str(rc)); return; }
+    if (rc != PLO5_OK) { engine_error(c, rc); return; }
 
     int nway = nopp + 1;
     double eqn = plo5_spr_eq_needed(spr, nway);
@@ -733,7 +775,7 @@ static void api_sprquiz(SOCKET c, const char *q)
     for (int it = 0; it < 12; it++) {
         double mid = (lo + hi) * 0.5;
         rc = plo5_percentile_hand_on(mid, board, nb, hand);
-        if (rc != PLO5_OK) { json_error(c, err_str(rc)); return; }
+        if (rc != PLO5_OK) { engine_error(c, rc); return; }
         for (;;) {
             rc = plo5_spr_row_eval(hand, board, nb, tlo, thi, nopp, pot, spr,
                                    trials, 777u + (unsigned)it, g_ncpu, &row);
@@ -741,7 +783,7 @@ static void api_sprquiz(SOCKET c, const char *q)
             tlo = tlo - 5.0 > 0 ? tlo - 5.0 : 0;
             widened = 1;
         }
-        if (rc != PLO5_OK) { json_error(c, err_str(rc)); return; }
+        if (rc != PLO5_OK) { engine_error(c, rc); return; }
         double gap = fabs(row.hero_eq - target);
         if (gap < best_gap) { best_gap = gap; memcpy(best, hand, sizeof best); }
         if (gap < 0.004) break;
@@ -757,7 +799,7 @@ static void api_sprquiz(SOCKET c, const char *q)
         tlo = tlo - 5.0 > 0 ? tlo - 5.0 : 0;
         widened = 1;
     }
-    if (rc != PLO5_OK) { json_error(c, err_str(rc)); return; }
+    if (rc != PLO5_OK) { engine_error(c, rc); return; }
 
     for (int i = 1; i < 5; i++) {                 /* sort desc for display */
         int v = hand[i], j = i - 1;

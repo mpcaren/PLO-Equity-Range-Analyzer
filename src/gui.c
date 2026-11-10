@@ -49,7 +49,12 @@ static double g_chain_lo[NP_MAX][2], g_chain_hi[NP_MAX][2];
 static int    g_sel_p = 0;              /* target player for Deal */
 static int    g_prec = 1;
 static int    g_auto = 0;               /* auto-recalculate off by default */
-static int    g_stale = 1;
+/* Every change to the inputs bumps g_rev; a request remembers the
+ * revision it was built from. "Are the results on screen current?" is
+ * then a comparison (results_stale), never a flag someone has to
+ * remember to set — including when a result arrives for inputs that
+ * were edited while it was being computed. */
+static unsigned g_rev = 0;
 static int    g_ranks = 0;              /* rank table loaded */
 static int    g_pend_rank = -1;
 static double g_qpct = 30.0;            /* percentile query */
@@ -75,16 +80,15 @@ static const struct { const wchar_t *name; uint64_t trials, max_enum; } PREC[3] 
     { L"Precise",  10000000, 2000000 },
 };
 
-/* results shown in the UI */
-static plo5_result g_res;
-static int      g_res_ok = 0;
-static int      g_res_np = 0;
-static double   g_res_ms = 0;
-static unsigned g_gen = 0, g_done_gen = 0;
-static wchar_t  g_hint[192];            /* why the state is not computable */
-static wchar_t  g_err[128];             /* last engine error */
+/* what a queued request asks the worker for — exactly one of these */
+typedef enum {
+    REQ_EQUITY = 0,             /* equity of the players on screen */
+    REQ_BUILD_RANKS,            /* just build the board ranking */
+    REQ_FIND_EQ                 /* search for a hand with `target` equity */
+} req_kind;
 
 typedef struct {
+    req_kind kind;
     plo5_player pl[NP_MAX];
     int np;
     int board[5], nb;
@@ -92,11 +96,23 @@ typedef struct {
     int db;                     /* double board split pot */
     int dead[NDEAD], nd;
     uint64_t trials, max_enum;
-    int build_only;             /* just build the board ranking */
-    int find_eq;                /* search for a hand with this equity */
-    double target;              /* target equity, 0..1 */
-    unsigned gen;
+    double target;              /* REQ_FIND_EQ: target equity, 0..1 */
+    unsigned gen;               /* request number: the newest one wins */
+    unsigned rev;               /* g_rev of the inputs it was built from */
 } req_t;
+
+/* results shown in the UI. g_res_req is the request they answer, so
+ * labels (Copy, hand-type window) describe what was computed even after
+ * the inputs on screen have moved on. */
+static plo5_result g_res;
+static req_t    g_res_req;
+static int      g_res_ok = 0;
+static int      g_res_np = 0;
+static double   g_res_ms = 0;
+static unsigned g_gen = 0, g_done_gen = 0;
+static wchar_t  g_hint[192];            /* why the inputs are not computable */
+static wchar_t  g_note[192];            /* why the last button press did nothing */
+static wchar_t  g_err[128];             /* last engine error */
 
 static req_t            g_req;
 static CRITICAL_SECTION g_cs;
@@ -211,6 +227,7 @@ static int   g_drag_p = -1, g_drag_hi = 0;
 
 static int cur_board(int out[5]);
 static int cur_board2(int out[5]);
+static int range_unavailable(void);
 
 static void add_btn(int id, int x, int y, int w, int h, const wchar_t *label,
                     int on, int dis)
@@ -321,10 +338,7 @@ static void compute_layout(void)
         g_prow_r[p].right = g_cw - M; g_prow_r[p].bottom = y + RH;
 
         static const wchar_t *MODES[3] = { L"Hand", L"Range", L"Rnd" };
-        int bb[5], bb2[5];
-        int range_dis = !g_ranks &&
-            (g_db ? (cur_board(bb) < 3 || cur_board2(bb2) < 3)
-                  : cur_board(bb) < 3);
+        int range_dis = range_unavailable();
         for (int m = 0; m < 3; m++)
             add_btn(B_MODE0 + p * 4 + m, S(46) + m * S(40), y + S(17),
                     S(40), S(24), MODES[m],
@@ -422,20 +436,29 @@ static DWORD WINAPI worker(LPVOID unused)
         memset(&r, 0, sizeof r);
         double t0 = now_ms();
         int rc;
-        if (rq.find_eq) {
+        if (rq.kind == REQ_FIND_EQ) {
             /* binary search the strength distribution for a hand whose
              * equity vs one random opponent matches the target */
             int hand[5] = { -1, -1, -1, -1, -1 };
             double eq = -1;
+            plo5_dist dist = plo5_dist_for(rq.db, rq.nb, rq.nb2);
             rc = PLO5_OK;
-            if (rq.db && rq.nb >= 3 && rq.nb2 >= 3)
+            switch (dist) {
+            case PLO5_DIST_BOARDS2:
                 rc = plo5_board_ranks_build2(rq.board, rq.nb, rq.board2,
                                              rq.nb2, 100, g_ncpu, NULL, NULL);
-            else if (!rq.db && rq.nb >= 3)
+                break;
+            case PLO5_DIST_BOARD:
                 rc = plo5_board_ranks_build(rq.board, rq.nb, 100, g_ncpu,
                                             NULL, NULL);
-            else if (!plo5_ranks_loaded())
-                rc = PLO5_ERR_RANKS;
+                break;
+            case PLO5_DIST_PREFLOP:
+                if (!plo5_ranks_loaded()) rc = PLO5_ERR_RANKS;
+                break;
+            default:            /* find_eq_now does not queue these */
+                rc = PLO5_ERR_BOARD;
+                break;
+            }
             if (rc == PLO5_OK) {
                 double lo = 0, hi = 100;
                 plo5_player pl[2];
@@ -444,12 +467,12 @@ static DWORD WINAPI worker(LPVOID unused)
                 pl[1].type = PLO5_P_RANDOM;
                 for (int it = 0; it < 12; it++) {
                     double mid = (lo + hi) * 0.5;
-                    int rc2 = rq.db && rq.nb >= 3
+                    int rc2 = dist == PLO5_DIST_BOARDS2
                         ? plo5_percentile_hand_2b(mid, rq.board, rq.nb,
                                                   rq.board2, rq.nb2, hand)
-                        : plo5_percentile_hand_on(mid,
-                              rq.nb >= 3 ? rq.board : NULL,
-                              rq.nb >= 3 ? rq.nb : 0, hand);
+                        : dist == PLO5_DIST_BOARD
+                        ? plo5_percentile_hand_on(mid, rq.board, rq.nb, hand)
+                        : plo5_percentile_hand(mid, hand);
                     if (rc2 != PLO5_OK) { rc = rc2; break; }
                     memcpy(pl[0].cards, hand, sizeof hand);
                     plo5_result rr;
@@ -476,7 +499,7 @@ static DWORD WINAPI worker(LPVOID unused)
             PostMessage(g_hwnd, WM_APP_RESULT, (WPARAM)rq.gen, (LPARAM)rc);
             continue;
         }
-        if (rq.build_only)
+        if (rq.kind == REQ_BUILD_RANKS)
             rc = rq.db
                 ? plo5_board_ranks_build2(rq.board, rq.nb, rq.board2, rq.nb2,
                                           100, g_ncpu, NULL, NULL)
@@ -519,6 +542,72 @@ static int cur_board2(int out[5])
 /* board tables must not be queried while the worker may be rebuilding them */
 static int worker_idle(void) { return g_done_gen == g_gen; }
 
+/* do the results on screen describe the inputs on screen? */
+static int results_stale(void)
+{
+    return !g_res_ok || g_res_req.rev != g_rev;
+}
+
+/* the strength distribution percentiles refer to for the board(s) on
+ * screen (PLO5_DIST_NONE while a board is incomplete, or with exactly
+ * one of two boards set) */
+static plo5_dist cur_dist(void)
+{
+    int b[5], b2[5];
+    return plo5_dist_for(g_db, cur_board(b), g_db ? cur_board2(b2) : 0);
+}
+
+/* Range mode needs a distribution to slice: a ranked board, or the
+ * preflop table */
+static int range_unavailable(void)
+{
+    plo5_dist d = cur_dist();
+    return !g_ranks && d != PLO5_DIST_BOARD && d != PLO5_DIST_BOARDS2;
+}
+
+/* is player p's street filter i (0 = flop, 1 = turn) set, i.e. not 0-100? */
+static int chain_on(int p, int i)
+{
+    return fabs(g_chain_lo[p][i]) > 0.01 || fabs(g_chain_hi[p][i] - 100) > 0.01;
+}
+
+/* The one line of status under the players. Exactly one applies, in
+ * this order of precedence. */
+typedef enum {
+    UI_COMPUTING,   /* the worker has a request                      */
+    UI_ERROR,       /* the last request failed (g_err)               */
+    UI_NOTE,        /* the last button press could not act (g_note)  */
+    UI_BLOCKED,     /* the inputs are not computable (g_hint)        */
+    UI_STALE,       /* results are for earlier inputs                */
+    UI_READY
+} ui_status;
+
+static ui_status ui_status_now(void)
+{
+    if (!worker_idle()) return UI_COMPUTING;
+    if (g_err[0])       return UI_ERROR;
+    if (g_note[0])      return UI_NOTE;
+    if (g_hint[0])      return UI_BLOCKED;
+    if (results_stale()) return UI_STALE;
+    return UI_READY;
+}
+
+static const wchar_t *err_text(int rc)
+{
+    switch (rc) {
+    case PLO5_ERR_PLAYERS: return L"need 2..6 players";
+    case PLO5_ERR_BOARD:   return L"board must have 0, 3, 4 or 5 cards";
+    case PLO5_ERR_CARD:    return L"invalid card";
+    case PLO5_ERR_DUP:     return L"duplicate card";
+    case PLO5_ERR_DECK:    return L"not enough cards left in the deck";
+    case PLO5_ERR_TRIALS:  return L"no trials and enumeration not possible";
+    case PLO5_ERR_RANKS:   return L"rank table missing — run plo5calc --gen-ranks";
+    case PLO5_ERR_IO:      return L"cannot read/write the rank file";
+    case PLO5_ERR_RANGE:   return L"range cannot be dealt with these dead cards";
+    default:               return L"invalid arguments";
+    }
+}
+
 static const wchar_t *street_name(int nb)
 {
     return nb == 0 ? L"pre" : nb == 3 ? L"flop" : nb == 4 ? L"turn" : L"river";
@@ -530,13 +619,12 @@ static const wchar_t *street_name(int nb)
 static double pct_for_display(const int cards[5], const wchar_t **tag)
 {
     int b[5], nb = cur_board(b);
-    if (g_db) {
+    plo5_dist dist = cur_dist();
+    if (dist == PLO5_DIST_BOARDS2 && worker_idle()) {
         int b2[5], nb2 = cur_board2(b2);
-        if (nb >= 3 && nb2 >= 3 && worker_idle()) {
-            double v = plo5_hand_percentile_2b(cards, b, nb, b2, nb2);
-            if (v >= 0) { *tag = L"2 bds"; return v; }
-        }
-    } else if (nb >= 3 && worker_idle()) {
+        double v = plo5_hand_percentile_2b(cards, b, nb, b2, nb2);
+        if (v >= 0) { *tag = L"2 bds"; return v; }
+    } else if (dist == PLO5_DIST_BOARD && worker_idle()) {
         double v = plo5_hand_percentile_on(cards, b, nb);
         if (v >= 0) { *tag = street_name(nb); return v; }
     }
@@ -556,7 +644,7 @@ static int validate_state(req_t *rq)
         if (slot_card[SLOT_BOARD + i] >= 0)
             rq->board[rq->nb++] = slot_card[SLOT_BOARD + i];
     if (rq->nb == 1 || rq->nb == 2) {
-        swprintf(g_hint, 192, L"Board%s needs 3, 4 or 5 cards (or none)",
+        swprintf(g_hint, 192, L"Board%ls needs 3, 4 or 5 cards (or none)",
                  g_db ? L" A" : L"");
         return -1;
     }
@@ -579,18 +667,19 @@ static int validate_state(req_t *rq)
                     rq->pl[p].cards[n++] = slot_card[p * 5 + i];
             if (n < 5) {
                 swprintf(g_hint, 192,
-                         L"Player %d needs %d more card%s — click the deck or "
+                         L"Player %d needs %d more card%ls — click the deck or "
                          L"type e.g.  a h  for A♥", p + 1, 5 - n,
                          5 - n == 1 ? L"" : L"s");
                 return -1;
             }
         } else if (g_mode[p] == PLO5_P_RANGE) {
-            if (rq->nb == 0 && (!g_db || rq->nb2 == 0) && !g_ranks) {
+            plo5_dist dist = plo5_dist_for(g_db, rq->nb, rq->nb2);
+            if (dist == PLO5_DIST_PREFLOP && !g_ranks) {
                 swprintf(g_hint, 192, L"Preflop ranges need the rank table — "
                          L"run plo5calc --gen-ranks");
                 return -1;
             }
-            if (g_db && (rq->nb > 0) != (rq->nb2 > 0)) {
+            if (dist == PLO5_DIST_NONE) {   /* one of two boards is empty */
                 swprintf(g_hint, 192, L"Double-board ranges need both boards "
                          L"set (or both empty)");
                 return -1;
@@ -604,12 +693,8 @@ static int validate_state(req_t *rq)
             rq->pl[p].lo = g_lo[p];
             rq->pl[p].hi = g_hi[p];
             if (!g_db) {
-                int f_on = fabs(g_chain_lo[p][0]) > 0.01 ||
-                          fabs(g_chain_hi[p][0] - 100) > 0.01;
-                int t_on = fabs(g_chain_lo[p][1]) > 0.01 ||
-                          fabs(g_chain_hi[p][1] - 100) > 0.01;
-                if (t_on) rq->pl[p].chain_n = 2;
-                else if (f_on) rq->pl[p].chain_n = 1;
+                if (chain_on(p, 1)) rq->pl[p].chain_n = 2;
+                else if (chain_on(p, 0)) rq->pl[p].chain_n = 1;
                 if (rq->pl[p].chain_n > 0 &&
                     g_chain_hi[p][0] <= g_chain_lo[p][0]) {
                     swprintf(g_hint, 192,
@@ -648,16 +733,18 @@ static void rank_board_now(void)
     rq.db = g_db;
     rq.nb = cur_board(rq.board);
     if (g_db) rq.nb2 = cur_board2(rq.board2);
-    if (rq.nb < 3 || (g_db && rq.nb2 < 3)) {
-        swprintf(g_hint, 192, g_db
+    plo5_dist dist = plo5_dist_for(g_db, rq.nb, rq.nb2);
+    if (dist != PLO5_DIST_BOARD && dist != PLO5_DIST_BOARDS2) {
+        swprintf(g_note, 192, g_db
                  ? L"Set at least a flop on BOTH boards first"
                  : L"Set a flop, turn or river first — preflop "
                    L"already uses the static table");
         InvalidateRect(g_hwnd, NULL, FALSE);
         return;
     }
-    rq.build_only = 1;
+    rq.kind = REQ_BUILD_RANKS;
     g_err[0] = 0;
+    g_note[0] = 0;
     EnterCriticalSection(&g_cs);
     rq.gen = ++g_gen;
     g_req = rq;
@@ -669,10 +756,13 @@ static void rank_board_now(void)
 static void calc_now(void)
 {
     req_t rq;
+    g_note[0] = 0;
     if (validate_state(&rq) != 0) {
         InvalidateRect(g_hwnd, NULL, FALSE);
         return;
     }
+    rq.kind = REQ_EQUITY;
+    rq.rev = g_rev;                 /* the inputs this answer will be for */
     g_err[0] = 0;
     EnterCriticalSection(&g_cs);
     rq.gen = ++g_gen;
@@ -686,7 +776,8 @@ static void update_qhand(void);
 
 static void state_changed(void)
 {
-    g_stale = 1;
+    g_rev++;                        /* results on screen are now for earlier inputs */
+    g_note[0] = 0;
     req_t tmp;
     validate_state(&tmp);           /* refresh hint text */
     update_qhand();                 /* street may have changed */
@@ -776,10 +867,7 @@ static void clear_player(int p)
 static void clear_all(void)
 {
     for (int s = 0; s < NSLOTS; s++) clear_slot(s);
-    g_active = 0;
-    for (int p = 0; p < NP_MAX; p++) {
-        if (g_mode[p] == PLO5_P_FIXED) continue;
-    }
+    g_active = next_empty(-1);      /* first slot that can take a card */
     apply_layout();
     state_changed();
 }
@@ -810,10 +898,7 @@ static void sync_chain_edits(int p)
 
 static void set_mode(int p, int mode)
 {
-    int bb[5], bb2[5];
-    if (mode == PLO5_P_RANGE && !g_ranks &&
-        (g_db ? (cur_board(bb) < 3 || cur_board2(bb2) < 3)
-              : cur_board(bb) < 3)) return;
+    if (mode == PLO5_P_RANGE && range_unavailable()) return;
     if (g_mode[p] == mode) return;
     g_mode[p] = mode;
     if (mode != PLO5_P_FIXED) {
@@ -840,11 +925,12 @@ static void update_qhand(void)
 {
     int b[5], nb = cur_board(b), got = 0;
     int b2[5], nb2 = g_db ? cur_board2(b2) : 0;
-    if (g_db && nb >= 3 && nb2 >= 3 && worker_idle() &&
+    plo5_dist dist = plo5_dist_for(g_db, nb, nb2);
+    if (dist == PLO5_DIST_BOARDS2 && worker_idle() &&
         plo5_percentile_hand_2b(g_qpct, b, nb, b2, nb2, g_qhand) == PLO5_OK) {
         g_qtag = L"2 bds";
         got = 1;
-    } else if (!g_db && nb >= 3 && worker_idle() &&
+    } else if (dist == PLO5_DIST_BOARD && worker_idle() &&
         plo5_percentile_hand_on(g_qpct, b, nb, g_qhand) == PLO5_OK) {
         g_qtag = street_name(nb);
         got = 1;
@@ -912,7 +998,7 @@ static void launch_quiz(void)
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     } else {
-        swprintf(g_hint, 192, L"plo5quiz.exe not found next to the calculator");
+        swprintf(g_note, 192, L"plo5quiz.exe not found next to the calculator");
         InvalidateRect(g_hwnd, NULL, FALSE);
     }
 }
@@ -944,26 +1030,25 @@ static void find_eq_now(void)
     rq.db = g_db;
     rq.nb = cur_board(rq.board);
     if (g_db) rq.nb2 = cur_board2(rq.board2);
-    if (rq.nb == 1 || rq.nb == 2 || (g_db && (rq.nb2 == 1 || rq.nb2 == 2))) {
-        swprintf(g_hint, 192, L"Finish the board first (0, 3, 4 or 5 cards)");
+    plo5_dist dist = plo5_dist_for(g_db, rq.nb, rq.nb2);
+    if (dist == PLO5_DIST_NONE) {
+        int partial = rq.nb == 1 || rq.nb == 2 || rq.nb2 == 1 || rq.nb2 == 2;
+        swprintf(g_note, 192, partial
+                 ? L"Finish the board first (0, 3, 4 or 5 cards)"
+                 : L"Double board: set both boards (or neither)");
         InvalidateRect(g_hwnd, NULL, FALSE);
         return;
     }
-    if (g_db && (rq.nb > 0) != (rq.nb2 > 0)) {
-        swprintf(g_hint, 192, L"Double board: set both boards (or neither)");
-        InvalidateRect(g_hwnd, NULL, FALSE);
-        return;
-    }
-    if (rq.nb == 0 && !g_ranks) {
-        swprintf(g_hint, 192, L"Preflop lookups need the rank table — "
+    if (dist == PLO5_DIST_PREFLOP && !g_ranks) {
+        swprintf(g_note, 192, L"Preflop lookups need the rank table — "
                  L"run plo5calc --gen-ranks");
         InvalidateRect(g_hwnd, NULL, FALSE);
         return;
     }
-    rq.find_eq = 1;
+    rq.kind = REQ_FIND_EQ;
     rq.target = g_eq_target / 100.0;
     g_err[0] = 0;
-    g_hint[0] = 0;
+    g_note[0] = 0;
     EnterCriticalSection(&g_cs);
     rq.gen = ++g_gen;
     g_req = rq;
@@ -1013,6 +1098,10 @@ static void draw_empty_slot(HDC dc, const RECT *r, int active, int hot)
 {
     rrect(dc, r, active ? C_SEL_BG : hot ? C_HOT : C_EMPTY,
           active ? C_SEL : C_BORDER, active ? S(2) : 1);
+    if (active && g_pend_rank >= 0) {   /* rank typed, suit still to come */
+        wchar_t t[3] = { RANKW[g_pend_rank], L'?', 0 };
+        dtext(dc, r, t, C_SEL, g_f_card, DT_MID);
+    }
 }
 
 /* draw a 5-card hand as colored text, returns nothing; clips to rect */
@@ -1112,7 +1201,7 @@ static void draw_all(HDC dc)
                 const wchar_t *tag;
                 double pc = pct_for_display(cd, &tag);
                 if (pc >= 0) {
-                    swprintf(t, 128, L"%.1f\n%s", pc, tag);
+                    swprintf(t, 128, L"%.1f\n%ls", pc, tag);
                     RECT tr = { S(368), pr.top + S(8), S(414), pr.bottom - S(8) };
                     dtext(dc, &tr, t, C_TXT_SOFT, g_f_sm, DT_CENTER | DT_WORDBREAK);
                 }
@@ -1153,11 +1242,7 @@ static void draw_all(HDC dc)
                 dtext(dc, &tl, L"turn", C_TXT_SOFT, g_f_sm, DT_LV);
                 RECT td = { S(358), pr.top + S(51), S(368), pr.top + S(73) };
                 dtext(dc, &td, L"-", C_TXT_SOFT, g_f_sm, DT_MID);
-                int chained = fabs(g_chain_lo[p][0]) > 0.01 ||
-                             fabs(g_chain_hi[p][0] - 100) > 0.01 ||
-                             fabs(g_chain_lo[p][1]) > 0.01 ||
-                             fabs(g_chain_hi[p][1] - 100) > 0.01;
-                if (chained) {
+                if (chain_on(p, 0) || chain_on(p, 1)) {
                     RECT ct = { S(404), pr.top + S(51), S(452), pr.top + S(73) };
                     dtext(dc, &ct, L"chained", PCOL[p], g_f_sm, DT_LV);
                 }
@@ -1169,9 +1254,10 @@ static void draw_all(HDC dc)
 
         /* results */
         if (g_res_ok && p < g_res_np) {
+            int stale = results_stale();
             int bx = S(452), bw = S(240);
-            COLORREF fillc = g_stale ? mixc(PCOL[p], C_BG, 55) : PCOL[p];
-            COLORREF txtc = g_stale ? C_TXT_DIM : C_TXT;
+            COLORREF fillc = stale ? mixc(PCOL[p], C_BG, 55) : PCOL[p];
+            COLORREF txtc = stale ? C_TXT_DIM : C_TXT;
             RECT bar = { bx, pr.top + S(15), bx + bw, pr.top + S(35) };
             rrect(dc, &bar, C_BAR_BG, C_BAR_BG, 1);
             int fw = (int)(bw * g_res.equity[p] + 0.5);
@@ -1190,7 +1276,7 @@ static void draw_all(HDC dc)
                          g_res.win[p] * 100.0, g_res.tie[p] * 100.0,
                          g_res.ci95[p] * 100.0);
             RECT sr = { bx, bar.bottom + S(3), g_cw - S(14), pr.bottom };
-            dtext(dc, &sr, t, g_stale ? C_TXT_DIM : C_TXT_SOFT, g_f_sm,
+            dtext(dc, &sr, t, stale ? C_TXT_DIM : C_TXT_SOFT, g_f_sm,
                   DT_LEFT | DT_TOP | DT_SINGLELINE);
         }
     }
@@ -1236,17 +1322,18 @@ static void draw_all(HDC dc)
     }
 
     /* buttons */
+    int calc_due = results_stale();     /* Calculate is the next step */
     for (int i = 0; i < g_nbtn; i++) {
         btn_t *b = &g_btn[i];
         COLORREF bgc = b->dis ? C_EMPTY : b->on ? C_SEL :
                        (g_hot_btn == i ? C_HOT : C_CARD);
         COLORREF fg = b->dis ? C_TXT_DIM : b->on ? RGB(255, 255, 255) : C_TXT;
         HFONT f = b->id == B_CALC ? g_f_calc : g_f_ui;
-        if (b->id == B_CALC && !b->dis && g_stale) {
+        if (b->id == B_CALC && !b->dis && calc_due) {
             bgc = C_SEL;
             fg = RGB(255, 255, 255);
         }
-        rrect(dc, &b->r, bgc, b->on || (b->id == B_CALC && g_stale) ? C_SEL : C_BORDER, 1);
+        rrect(dc, &b->r, bgc, b->on || (b->id == B_CALC && calc_due) ? C_SEL : C_BORDER, 1);
         dtext(dc, &b->r, b->label, fg, f, DT_MID);
     }
 
@@ -1257,9 +1344,9 @@ static void draw_all(HDC dc)
         wchar_t n[32];
         fmt_u64(g_res.samples, n);
         if (g_res.exact)
-            swprintf(st, 384, L"Exact — %s runouts · %.0f ms\n", n, g_res_ms);
+            swprintf(st, 384, L"Exact — %ls runouts · %.0f ms\n", n, g_res_ms);
         else
-            swprintf(st, 384, L"Monte Carlo — %s trials · %.0f ms · %d thr\n",
+            swprintf(st, 384, L"Monte Carlo — %ls trials · %.0f ms · %d thr\n",
                      n, g_res_ms, g_ncpu);
     }
     wcscat(st, g_ranks ? L"Preflop ranks: loaded · "
@@ -1277,7 +1364,7 @@ static void draw_all(HDC dc)
         if (worker_idle() && plo5_board_ranks_state(bb, &bn)) {
             wchar_t bt[64], cs[4];
             char c8[3];
-            swprintf(bt, 64, L"board ranks: %s ", street_name(bn));
+            swprintf(bt, 64, L"board ranks: %ls ", street_name(bn));
             for (int i = 0; i < bn; i++) {
                 plo5_card_str(bb[i], c8);
                 cs[0] = c8[0]; cs[1] = c8[1]; cs[2] = 0;
@@ -1299,22 +1386,32 @@ static void draw_all(HDC dc)
     const wchar_t *bl = NULL;
     COLORREF bc = C_TXT_SOFT;
     wchar_t tmp[224];
-    if (g_done_gen != g_gen) {
+    switch (ui_status_now()) {
+    case UI_COMPUTING:
         bl = L"computing…";
         bc = C_SEL;
-    } else if (g_err[0]) {
+        break;
+    case UI_ERROR:
         bl = g_err;
         bc = RGB(200, 40, 40);
-    } else if (g_hint[0]) {
+        break;
+    case UI_NOTE:
+        bl = g_note;
+        bc = C_WARN;
+        break;
+    case UI_BLOCKED:
         bl = g_hint;
         bc = C_WARN;
-    } else if (g_stale) {
+        break;
+    case UI_STALE:
         bl = L"Results out of date — press Calculate (Enter), or turn on Auto";
         bc = C_WARN;
-    } else {
+        break;
+    default:
         swprintf(tmp, 224, L"Click deck to assign · right-click removes · "
                  L"type  a h  → A♥ · Enter = Calculate");
         bl = tmp;
+        break;
     }
     dtext(dc, &g_bottom_r, bl, bc, g_f_sm, DT_LV);
 }
@@ -1326,59 +1423,52 @@ static void draw_all(HDC dc)
 static void copy_results(void)
 {
     if (!g_res_ok) return;
+    /* everything below comes from g_res_req — the inputs the numbers were
+     * computed for — not from whatever is on screen by now */
+    const req_t *rq = &g_res_req;
     wchar_t buf[1200], line[160];
     buf[0] = 0;
     char cs[3];
-    for (int p = 0; p < g_res_np; p++) {
+    for (int p = 0; p < rq->np; p++) {
         wchar_t hand[32] = L"random";
-        if (g_mode[p] == PLO5_P_FIXED) {
+        if (rq->pl[p].type == PLO5_P_FIXED) {
             int o = 0;
             for (int i = 0; i < 5; i++) {
-                if (slot_card[p * 5 + i] < 0) break;
-                plo5_card_str(slot_card[p * 5 + i], cs);
+                plo5_card_str(rq->pl[p].cards[i], cs);
                 hand[o++] = cs[0]; hand[o++] = cs[1];
             }
             hand[o] = 0;
-        } else if (g_mode[p] == PLO5_P_RANGE) {
-            swprintf(hand, 32, L"%.0f-%.0f pct", g_lo[p], g_hi[p]);
+        } else if (rq->pl[p].type == PLO5_P_RANGE) {
+            swprintf(hand, 32, L"%.0f-%.0f pct", rq->pl[p].lo, rq->pl[p].hi);
         }
-        swprintf(line, 160, L"P%d %-14s equity %6.2f%%  win %6.2f%%  tie %5.2f%%",
+        swprintf(line, 160, L"P%d %-14ls equity %6.2f%%  win %6.2f%%  tie %5.2f%%",
                  p + 1, hand, g_res.equity[p] * 100.0, g_res.win[p] * 100.0,
                  g_res.tie[p] * 100.0);
         lstrcatW(buf, line);
         lstrcatW(buf, L"\r\n");
     }
-    if (g_db) lstrcatW(buf, L"(double board, split pot)\r\n");
-    int nbo = 0;
+    if (rq->db) lstrcatW(buf, L"(double board, split pot)\r\n");
     wchar_t bs[32] = L"";
-    for (int i = 0; i < 5; i++)
-        if (slot_card[SLOT_BOARD + i] >= 0) {
-            plo5_card_str(slot_card[SLOT_BOARD + i], cs);
-            bs[nbo * 2] = cs[0]; bs[nbo * 2 + 1] = cs[1]; bs[nbo * 2 + 2] = 0;
-            nbo++;
-        }
-    if (nbo) {
-        swprintf(line, 160, g_db ? L"board A %s\r\n" : L"board %s\r\n", bs);
+    for (int i = 0; i < rq->nb; i++) {
+        plo5_card_str(rq->board[i], cs);
+        bs[i * 2] = cs[0]; bs[i * 2 + 1] = cs[1]; bs[i * 2 + 2] = 0;
+    }
+    if (rq->nb) {
+        swprintf(line, 160, rq->db ? L"board A %ls\r\n" : L"board %ls\r\n", bs);
         lstrcatW(buf, line);
     }
-    if (g_db) {
-        nbo = 0;
-        bs[0] = 0;
-        for (int i = 0; i < 5; i++)
-            if (slot_card[SLOT_BOARD2 + i] >= 0) {
-                plo5_card_str(slot_card[SLOT_BOARD2 + i], cs);
-                bs[nbo * 2] = cs[0]; bs[nbo * 2 + 1] = cs[1]; bs[nbo * 2 + 2] = 0;
-                nbo++;
-            }
-        if (nbo) {
-            swprintf(line, 160, L"board B %s\r\n", bs);
-            lstrcatW(buf, line);
+    if (rq->db && rq->nb2) {
+        for (int i = 0; i < rq->nb2; i++) {
+            plo5_card_str(rq->board2[i], cs);
+            bs[i * 2] = cs[0]; bs[i * 2 + 1] = cs[1]; bs[i * 2 + 2] = 0;
         }
+        swprintf(line, 160, L"board B %ls\r\n", bs);
+        lstrcatW(buf, line);
     }
     wchar_t n[32];
     fmt_u64(g_res.samples, n);
-    swprintf(line, 160, g_res.exact ? L"(exact, %s runouts)\r\n"
-                                    : L"(Monte Carlo, %s trials)\r\n", n);
+    swprintf(line, 160, g_res.exact ? L"(exact, %ls runouts)\r\n"
+                                    : L"(Monte Carlo, %ls trials)\r\n", n);
     lstrcatW(buf, line);
 
     size_t bytes = ((size_t)lstrlenW(buf) + 1) * sizeof(wchar_t);
@@ -1470,7 +1560,7 @@ static void on_button(int id)
     if (id == B_AUTO) {
         g_auto = !g_auto;
         apply_layout();
-        if (g_auto && g_stale) calc_now();
+        if (g_auto && results_stale()) calc_now();
         InvalidateRect(g_hwnd, NULL, FALSE);
         return;
     }
@@ -1527,9 +1617,13 @@ static void on_char(wchar_t ch)
         int card = g_pend_rank * 4 + suit;
         g_pend_rank = -1;
         if (card_slot[card] < 0) place_card(card);
+        InvalidateRect(g_hwnd, NULL, FALSE);
         return;
     }
-    if (rank >= 0) g_pend_rank = rank;
+    if (rank >= 0) {
+        g_pend_rank = rank;         /* shown in the active slot as "A?" */
+        InvalidateRect(g_hwnd, NULL, FALSE);
+    }
 }
 
 static void drag_track(int p, int x)
@@ -1631,10 +1725,11 @@ static void ht_paint(HWND h, HDC dc, int W, int H)
     for (int p = 0; p < g_res_np; p++) {
         wchar_t lbl[16], hdr[64];
         swprintf(lbl, 16, L"P%d", p + 1);
-        const wchar_t *modestr = g_mode[p] == PLO5_P_RANDOM ? L"random" :
-                                 g_mode[p] == PLO5_P_RANGE ? L"range" : L"hand";
-        swprintf(hdr, 64, L"Player %d (%s)%s", p + 1, modestr,
-                 g_db ? L" — board A" : L"");
+        int ptype = g_res_req.pl[p].type;   /* as computed, not as on screen */
+        const wchar_t *modestr = ptype == PLO5_P_RANDOM ? L"random" :
+                                 ptype == PLO5_P_RANGE ? L"range" : L"hand";
+        swprintf(hdr, 64, L"Player %d (%ls)%ls", p + 1, modestr,
+                 g_res_req.db ? L" — board A" : L"");
         RECT hr = { S(16), y, W - S(16), y + S(18) };
         dtext(dc, &hr, hdr, PCOL[p], g_f_lbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         y += S(20);
@@ -1647,7 +1742,7 @@ static void ht_paint(HWND h, HDC dc, int W, int H)
         for (int c = 0; c < PLO5_NCAT; c++) {
             if (g_res.hand_type[p][c] < 0.0005) continue;
             wchar_t seg[48];
-            swprintf(seg, 48, L"%s %.1f%%   ", CAT_NAME[c],
+            swprintf(seg, 48, L"%ls %.1f%%   ", CAT_NAME[c],
                      g_res.hand_type[p][c] * 100.0);
             wcscat(nums, seg);
         }
@@ -1655,7 +1750,7 @@ static void ht_paint(HWND h, HDC dc, int W, int H)
         dtext(dc, &numr, nums, C_TXT_SOFT, g_f_sm, DT_LEFT | DT_TOP | DT_WORDBREAK);
         y += S(20);
 
-        if (g_db) {
+        if (g_res_req.db) {
             ht_draw_bar_row(dc, S(16), y, barw, rh, g_res.hand_type_b[p], lbl, C_TXT);
             RECT bl = { S(16) + S(64) + barw + S(6), y, W - S(16), y + rh };
             dtext(dc, &bl, L"Board B", C_TXT_DIM, g_f_sm, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -1664,7 +1759,7 @@ static void ht_paint(HWND h, HDC dc, int W, int H)
             for (int c = 0; c < PLO5_NCAT; c++) {
                 if (g_res.hand_type_b[p][c] < 0.0005) continue;
                 wchar_t seg[48];
-                swprintf(seg, 48, L"%s %.1f%%   ", CAT_NAME[c],
+                swprintf(seg, 48, L"%ls %.1f%%   ", CAT_NAME[c],
                          g_res.hand_type_b[p][c] * 100.0);
                 wcscat(nums, seg);
             }
@@ -1713,7 +1808,7 @@ static LRESULT CALLBACK ht_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 static int ht_window_height(void)
 {
     int rows = g_res_ok ? g_res_np : 1;
-    int per_player = g_db ? S(150) : S(90);
+    int per_player = g_res_ok && g_res_req.db ? S(150) : S(90);
     return S(96) + rows * per_player + S(24);
 }
 
@@ -1843,7 +1938,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     case WM_KEYDOWN:
         if (w == VK_RETURN) { calc_now(); return 0; }
-        if (w == VK_ESCAPE) { g_pend_rank = -1; return 0; }
+        if (w == VK_ESCAPE) {
+            g_pend_rank = -1;
+            InvalidateRect(h, NULL, FALSE);
+            return 0;
+        }
         if (w == VK_DELETE || w == VK_BACK) {
             if (g_active >= 0 && slot_card[g_active] >= 0) {
                 clear_slot(g_active);
@@ -1891,8 +1990,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_APP_RESULT:
         EnterCriticalSection(&g_cs);
         if ((unsigned)w == g_gen) {
-            int build_only = g_req.build_only;
-            if (g_req.find_eq) {
+            if (g_req.kind == REQ_FIND_EQ) {
                 if (g_wrc == PLO5_OK && g_wehand[0] >= 0) {
                     memcpy(g_ehand, g_wehand, sizeof g_ehand);
                     /* sort descending for display */
@@ -1907,7 +2005,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
                     g_ehand_eq = g_weq;
                     g_err[0] = 0;
                 } else {
-                    swprintf(g_err, 128, L"equity search failed (%d)", g_wrc);
+                    swprintf(g_err, 128, L"equity search failed — %ls",
+                             err_text(g_wrc));
                 }
                 g_done_gen = (unsigned)w;
                 LeaveCriticalSection(&g_cs);
@@ -1916,18 +2015,18 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
                 return 0;
             }
             if (g_wrc == PLO5_OK) {
-                if (!build_only) {
+                if (g_req.kind == REQ_EQUITY) {
+                    /* stale-ness follows from g_res_req.rev vs g_rev:
+                     * an answer for inputs edited meanwhile shows dimmed */
                     g_res = g_wres;
+                    g_res_req = g_req;
                     g_res_ms = g_wms;
                     g_res_np = g_req.np;
                     g_res_ok = 1;
-                    g_stale = 0;
                 }
                 g_err[0] = 0;
             } else {
-                swprintf(g_err, 128, L"engine error %d%s", g_wrc,
-                         g_wrc == PLO5_ERR_RANGE ?
-                         L" — range clashes with dead cards" : L"");
+                swprintf(g_err, 128, L"%ls", err_text(g_wrc));
             }
             g_done_gen = (unsigned)w;
         }

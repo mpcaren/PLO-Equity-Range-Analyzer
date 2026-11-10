@@ -56,10 +56,14 @@ plo5web$(EXE): src/web.c src/plo5.c src/plo5.h src/spr.c src/spr.h src/cfg.c src
 test: plo5tests$(EXE)
 	./plo5tests$(EXE)
 
+# web UI state machines (web/machines.js): plain Node 18+, nothing to install
+test-web:
+	node --test tests/web/machines.test.js
+
 bench: plo5calc$(EXE)
 	./plo5calc$(EXE) --bench
 
 clean:
 	rm -f plo5calc$(EXE) plo5tests$(EXE) plo5gui$(EXE) plo5quiz$(EXE) plo5spr$(EXE) plo5setup$(EXE) *.o *.obj
 
-.PHONY: all gui test bench clean
+.PHONY: all gui test test-web bench clean

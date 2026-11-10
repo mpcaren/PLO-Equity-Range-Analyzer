@@ -3,33 +3,23 @@
 "use strict";
 
 const html = htm.bind(React.createElement);
-const { useState, useEffect, useRef, useMemo, useCallback } = React;
+const { useState, useEffect, useRef, useMemo, useCallback, useReducer } = React;
+
+/* State lives in machines.js (pure, unit-tested): every "in the middle
+ * of something" in this file is a named state of one of those machines.
+ * The components below only do I/O and rendering. */
+const M = PLO5Machines;
+const { RANKS, SUITS, idToStr, strToIds, remote, remoteView, calcView } = M;
 
 /* ------------------------------------------------------------------ */
 /* Card helpers (same encoding as the engine: id = rank*4 + suit)      */
 /* ------------------------------------------------------------------ */
 
-const RANKS = "23456789TJQKA";
-const SUITS = "cdhs";
 const SUITSYM = { c: "♣", d: "♦", h: "♥", s: "♠" };
 const PCOLORS = ["#60a5fa", "#f87171", "#4ade80", "#fbbf24", "#c084fc", "#2dd4bf"];
 
 const idRank = (id) => RANKS[id >> 2];
 const idSuit = (id) => SUITS[id & 3];
-const idToStr = (id) => idRank(id) + idSuit(id);
-const cardsToStr = (arr) => arr.filter((c) => c != null).map(idToStr).join("");
-
-function strToIds(s) {
-  const out = [];
-  const t = s.replace(/[\s,]/g, "");
-  for (let i = 0; i + 1 < t.length; i += 2) {
-    const r = RANKS.indexOf(t[i].toUpperCase());
-    const u = SUITS.indexOf(t[i + 1].toLowerCase());
-    if (r < 0 || u < 0) return null;
-    out.push(r * 4 + u);
-  }
-  return out;
-}
 
 /* fallback presets; /api/status serves per-machine calibrated ones
  * (written by plo5setup into plo5config.ini) */
@@ -39,20 +29,119 @@ const PRECISIONS = [
   { name: "Precise", trials: 10000000, maxenum: 2000000 },
 ];
 
-const newPlayer = () => ({
-  mode: "hand",
-  cards: [null, null, null, null, null],
-  lo: 0, hi: 100,
-  chain: [{ lo: 0, hi: 100 }, { lo: 0, hi: 100 }],
-});
+const DEFAULT_CATEGORIES =
+  ["High Card", "Pair", "Two Pair", "Trips", "Straight", "Flush", "Full House", "Quads", "Straight Flush"];
 
 const fmtInt = (n) => Number(n).toLocaleString("en-US");
+
+/* ------------------------------------------------------------------ */
+/* Server access + small hooks                                         */
+/* ------------------------------------------------------------------ */
+
+const UNREACHABLE = "server unreachable — is plo5web.exe still running?";
+const API_TIMEOUT_MS = 5 * 60 * 1000;   /* watchdog; real work finishes far sooner */
+
+const apiError = (code, message) => Object.assign(new Error(message), { code });
+
+/* GET a JSON endpoint. Resolves with the payload; rejects with an Error
+ * carrying a machine-readable .code — the server's "code" field (e.g.
+ * PLO5_ERR_RANKS), or NETWORK / UNAUTHORIZED / BAD_RESPONSE. */
+async function api(path, params) {
+  const qs = typeof params === "string" ? params : new URLSearchParams(params || {}).toString();
+  const ctl = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = ctl ? setTimeout(() => ctl.abort(), API_TIMEOUT_MS) : null;
+  let res, body = null;
+  try {
+    res = await fetch(qs ? path + "?" + qs : path, ctl ? { signal: ctl.signal } : undefined);
+    const text = await res.text();
+    try { body = JSON.parse(text); } catch { body = null; }
+  } catch {
+    throw apiError("NETWORK", UNREACHABLE);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  if (body && body.error) throw apiError(body.code || "ERROR", body.error);
+  if (res.status === 401) throw apiError("UNAUTHORIZED", "password required — reload the page to sign in");
+  if (!res.ok || body == null) throw apiError("BAD_RESPONSE", `unexpected answer from the server (HTTP ${res.status})`);
+  return body;
+}
+
+const plainError = (e) => ({ code: (e && e.code) || "ERROR", message: (e && e.message) || "request failed" });
+
+/* One `remote` machine plus the function that runs a request through
+ * it: run(key, load). The machine drops answers that are not for the
+ * latest key, so callers never track request ids themselves. */
+function useRemote() {
+  const [state, send] = useReducer(remote.reduce, undefined, remote.initial);
+  const run = useCallback((key, load) => {
+    send({ type: "REQUEST", key });
+    return load().then(
+      (data) => send({ type: "RESOLVE", key, data }),
+      (e) => send({ type: "REJECT", key, error: plainError(e) }));
+  }, []);
+  return [state, run];
+}
+
+/* window keydown listener that always sees the latest handler */
+function useWindowKey(handler, capture) {
+  const ref = useRef(handler);
+  ref.current = handler;
+  useEffect(() => {
+    const onKey = (ev) => ref.current(ev);
+    window.addEventListener("keydown", onKey, !!capture);
+    return () => window.removeEventListener("keydown", onKey, !!capture);
+  }, [capture]);
+}
+
+/* A button the user reached with Tab keeps its own Enter/Space behaviour.
+ * One that merely kept focus after a mouse click does not — there Enter
+ * means what the page says it means (calculate / next hand).
+ * (:focus-visible cannot tell these apart: browsers turn it on for a
+ * mouse-focused button as soon as any key is pressed.) */
+let focusMovedByKeyboard = false;
+window.addEventListener("keydown", (ev) => { if (ev.key === "Tab") focusMovedByKeyboard = true; }, true);
+window.addEventListener("pointerdown", () => { focusMovedByKeyboard = false; }, true);
+
+function isKeyboardFocusedButton(el) {
+  return focusMovedByKeyboard && !!el && el.tagName === "BUTTON";
+}
+
+/* transient message; a newer one replaces the older one's timer */
+function useToast(ms) {
+  const [toast, setToast] = useState(null);
+  const timer = useRef(null);
+  const show = useCallback((text) => {
+    clearTimeout(timer.current);
+    setToast(text);
+    timer.current = setTimeout(() => setToast(null), ms);
+  }, [ms]);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  return [toast, show];
+}
+
+/* navigator.clipboard only exists on https/localhost; other devices
+ * reach plo5web --lan over plain http, so fall back to execCommand */
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* fall through */ }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.cssText = "position:fixed;top:0;left:-9999px;opacity:0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}
 
 /* ------------------------------------------------------------------ */
 /* Small components                                                    */
 /* ------------------------------------------------------------------ */
 
-function CardFace({ id, used, onClick, small }) {
+function CardFace({ id, used, onClick }) {
   return html`<div
     className=${"card s-" + idSuit(id) + (used ? " used" : "")}
     onClick=${onClick}
@@ -60,11 +149,16 @@ function CardFace({ id, used, onClick, small }) {
   >${idRank(id)}${SUITSYM[idSuit(id)]}</div>`;
 }
 
-function Slot({ card, active, onClick, ph }) {
+/* name = "p0:2" / "b:0" / "b2:4" / "d:7" (data-slot, for tests and tools);
+ * pending = rank typed on the keyboard that is still waiting for its suit */
+function Slot({ card, active, onClick, name, pending }) {
   if (card != null)
     return html`<div className=${"slot filled card s-" + idSuit(card) + (active ? " active" : "")}
+      data-slot=${name} data-card=${idToStr(card)}
       onClick=${onClick}>${idRank(card)}${SUITSYM[idSuit(card)]}</div>`;
-  return html`<div className=${"slot" + (active ? " active" : "")} onClick=${onClick}>${ph || ""}</div>`;
+  return html`<div className=${"slot" + (active ? " active" : "")} data-slot=${name} onClick=${onClick}>
+    ${active && pending != null && html`<span className="pend" title="now type the suit: c d h s">${RANKS[pending]}?</span>`}
+  </div>`;
 }
 
 function HandText({ str }) {
@@ -104,9 +198,11 @@ function RangeSlider({ lo, hi, color, onChange }) {
     else onChange(lo, Math.max(p, lo));
   };
   const onMove = (ev) => { if (drag.current) apply(pctOf(ev)); };
+  /* the drag ends however the pointer goes away, not just on a clean release */
   const onUp = () => { drag.current = null; };
   return html`<div className="rslider" ref=${ref} style=${{ color }}
-    onPointerDown=${onDown} onPointerMove=${onMove} onPointerUp=${onUp}>
+    onPointerDown=${onDown} onPointerMove=${onMove} onPointerUp=${onUp}
+    onPointerCancel=${onUp} onLostPointerCapture=${onUp}>
     <div className="track" />
     <div className="band" style=${{ left: lo + "%", width: hi - lo + "%", background: color }} />
     <div className="thumb" style=${{ left: lo + "%" }} />
@@ -135,13 +231,19 @@ function HTBig({ dist, cats }) {
   </div>`;
 }
 
-function HandTypesModal({ result, playerLabels, cats, onClose }) {
+/* `result.input` is the table the numbers were computed for, so the
+ * labels always match the bars even after the table has moved on */
+function HandTypesModal({ result, outdated, cats, onClose }) {
+  useWindowKey((ev) => { if (ev.key === "Escape") onClose(); });
+  const playerLabels = result.input.specs;
   const boards = result.double ? [["Board A", result.handType], ["Board B", result.handTypeB]]
                                : [[null, result.handType]];
   return html`<div className="overlay" onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
-    <div className="modal">
+    <div className="modal" data-overlay="handTypes">
       <button className="btn small ghost close" onClick=${onClose}>Close</button>
       <h3>Hand Type Distribution</h3>
+      ${outdated && html`<div className="hint" role="status">
+        The table has changed since this was calculated — these are the previous results.</div>`}
       <div className="legend">
         ${cats.map((c, i) => html`<span key=${i}><i className=${"cat" + i} /> ${c}</span>`)}
       </div>
@@ -204,98 +306,70 @@ function QCards({ ids }) {
 function EquityQuiz() {
   const [dbl, setDbl] = useState(false);
   const [noppSel, setNoppSel] = useState(0); /* 0 = random, 1..5 fixed */
-  const [q, setQ] = useState(() => dealQuiz(0, false));
-  const [qnum, setQnum] = useState(1);
-  const [phase, setPhase] = useState(0); /* 0 = thinking, 1 = reveal */
+  /* thinking -> (waiting ->) revealed | failed: see equityQuiz in machines.js */
+  const [quiz, send] = useReducer(M.equityQuiz.reduce, undefined,
+    () => M.equityQuiz.initial(dealQuiz(0, false)));
   const [guess, setGuess] = useState("");
-  const [gval, setGval] = useState(null);
-  const [res, setRes] = useState(null);
   const [hint, setHint] = useState(null);
-  const [stats, setStats] = useState({ n: 0, sum: 0, best: Infinity, worst: 0 });
-  const gen = useRef(0);
-  const scored = useRef(false);
   const inputRef = useRef(null);
+  const q = quiz.question;
+  const thinking = quiz.status === "thinking";
 
   const deal = (sel, d) => {
-    setQ(dealQuiz(sel, d));
-    setQnum((n) => n + 1);
-    setPhase(0);
+    send({ type: "DEAL", question: dealQuiz(sel, d) });
     setGuess("");
-    setGval(null);
     setHint(null);
-    scored.current = false;
-    setTimeout(() => inputRef.current && inputRef.current.focus(), 0);
   };
 
-  /* compute truth in the background while the user thinks */
+  useEffect(() => { inputRef.current && inputRef.current.focus(); }, [quiz.qnum]);
+
+  /* compute the truth in the background while the user thinks; `req`
+   * changes with every new question and every retry */
   useEffect(() => {
-    const my = ++gen.current;
-    setRes(null);
-    const players = [cardsToStr(q.hero), ...Array(q.nopp).fill("random")].join(",");
-    const params = new URLSearchParams({
-      players,
-      board: cardsToStr(q.flop),
-      board2: q.dbl ? cardsToStr(q.flop2) : "",
+    const req = quiz.req;
+    api("/api/equity", {
+      players: [M.cardsToStr(q.hero), ...Array(q.nopp).fill("random")].join(","),
+      board: M.cardsToStr(q.flop),
+      board2: q.dbl ? M.cardsToStr(q.flop2) : "",
       double: q.dbl ? 1 : 0,
       trials: 500000,
       maxenum: 0,
       buildranks: 1,
-    });
-    fetch("/api/equity?" + params)
-      .then((r) => r.json())
-      .then((j) => { if (my === gen.current && !j.error) setRes(j); })
-      .catch(() => {});
-  }, [q]);
-
-  const applyScore = (g, eq) => {
-    const err = Math.abs(g - eq);
-    setStats((s) => ({
-      n: s.n + 1, sum: s.sum + err,
-      best: Math.min(s.best, err), worst: Math.max(s.worst, err),
-    }));
-    scored.current = true;
-  };
+    }).then(
+      (result) => send({ type: "TRUTH", req, result }),
+      (e) => send({ type: "TRUTH_FAILED", req, error: plainError(e) }));
+    // eslint-disable-next-line
+  }, [quiz.req]);
 
   const submit = () => {
-    const v = parseFloat(guess);
-    if (guess.trim() === "" || isNaN(v) || v < 0 || v > 100) {
+    const v = M.parseGuess(guess);
+    if (v == null) {
       setHint("Enter your equity estimate as 0–100");
       return;
     }
     setHint(null);
-    setGval(v);
-    setPhase(1);
-    if (res) applyScore(v, res.equity[0]);
+    send({ type: "SUBMIT", guess: v });
   };
 
-  /* guess was submitted before the result arrived */
-  useEffect(() => {
-    if (res && phase === 1 && gval != null && !scored.current)
-      applyScore(gval, res.equity[0]);
-    // eslint-disable-next-line
-  }, [res]);
+  const doEnter = () => { if (thinking) submit(); else deal(noppSel, dbl); };
 
-  const doEnter = () => { if (phase === 0) submit(); else deal(noppSel, dbl); };
-  const enterRef = useRef(doEnter);
-  enterRef.current = doEnter;
+  useWindowKey((ev) => {
+    if (ev.key !== "Enter" || isKeyboardFocusedButton(ev.target)) return;
+    ev.preventDefault();      /* a mouse-focused button must not fire as well */
+    ev.stopPropagation();
+    doEnter();
+  }, true);
 
-  useEffect(() => {
-    const onKey = (ev) => {
-      if (ev.key === "Enter") { ev.stopPropagation(); enterRef.current(); }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, []);
-
-  useEffect(() => { inputRef.current && inputRef.current.focus(); }, []);
-
+  const res = quiz.truth;
+  const gval = quiz.guess;
   const eq = res ? res.equity[0] : null;
-  const err = res && gval != null ? Math.abs(gval - eq) : null;
+  const err = quiz.status === "revealed" ? Math.abs(gval - eq) : null;
   const [gtxt, gcls] = err != null ? gradeOf(err) : ["", ""];
   const winLbl = q.dbl ? "scoop" : "win";
+  const stats = quiz.stats;
 
-  return html`<div>
-      <h3>Equity estimate — Question ${qnum}</h3>
+  return html`<div data-quiz="equity" data-state=${quiz.status}>
+      <h3>Equity estimate — Question ${quiz.qnum}</h3>
       <div className="qstats">
         ${stats.n > 0
           ? `answered ${stats.n} · avg error ${(stats.sum / stats.n).toFixed(1)}pp · best ${stats.best.toFixed(1)} · worst ${stats.worst.toFixed(1)}`
@@ -332,17 +406,24 @@ function EquityQuiz() {
         <span>Your equity estimate (%):</span>
         <input ref=${inputRef} type="number" min="0" max="100" step="0.1"
           inputMode="decimal" enterKeyHint="go"
-          value=${guess} disabled=${phase === 1}
+          value=${guess} disabled=${!thinking}
           onChange=${(e) => setGuess(e.target.value)} />
-        <button className=${"btn" + (phase === 0 ? " primary" : "")} onClick=${doEnter}>
-          ${phase === 0 ? "Submit" : "Next hand"}
+        <button className=${"btn" + (thinking ? " primary" : "")} onClick=${doEnter}>
+          ${thinking ? "Submit" : "Next hand"}
         </button>
       </div>
-      ${hint && html`<div className="qhint">${hint}</div>`}
+      ${hint && html`<div className="qhint" role="status">${hint}</div>`}
 
-      ${phase === 1 && html`<div className="qreveal">
-        ${!res && html`<div className="qcomputing"><span className="spin" />computing…</div>`}
-        ${res && html`
+      ${quiz.status === "waiting" && html`<div className="qreveal">
+        <div className="qcomputing"><span className="spin" />computing…</div>
+      </div>`}
+
+      ${quiz.status === "failed" && html`<div className="qreveal">
+        <div className="errbox" role="alert">Could not compute the answer — ${quiz.error.message}</div>
+        <button className="btn" style=${{ marginTop: 12 }} onClick=${() => send({ type: "RETRY" })}>Try again</button>
+      </div>`}
+
+      ${quiz.status === "revealed" && html`<div className="qreveal">
           <div className="qbar">
             <div className="qfill" style=${{ width: Math.max(0, Math.min(100, eq)) + "%" }} />
             <div className=${"qmark " + gcls} style=${{ left: Math.max(0, Math.min(100, gval)) + "%" }} />
@@ -353,7 +434,7 @@ function EquityQuiz() {
             ${winLbl} ${res.win[0].toFixed(1)}% · tie ${res.tie[0].toFixed(1)}%${res.pct && res.pct[0] != null
               ? ` · your hand is the ${res.pct[0].toFixed(0)}th percentile ${q.dbl ? "across both flops" : "on this flop"}`
               : ""}
-          </div>`}
+          </div>
       </div>`}
 
       <div className="qfoot"><span className="kbd">Enter</span> = submit / next question · <span className="kbd">Esc</span> closes</div>
@@ -369,74 +450,47 @@ function SprQuiz() {
   const [sprSel, setSprSel] = useState(0);   /* 0 = random 3-10 */
   const [noppSel, setNoppSel] = useState(0); /* 0 = random 1-5 */
   const [margin, setMargin] = useState(5);   /* pp from the stack-off point */
-  const [qnum, setQnum] = useState(0);
-  const [q, setQ] = useState(null);
-  const [phase, setPhase] = useState(0);     /* 0 dealing, 1 answer, 2 reveal */
-  const [choice, setChoice] = useState(null);
-  const [stats, setStats] = useState({ n: 0, right: 0, streak: 0, best: 0 });
-  const [err, setErr] = useState(null);
-  const gen = useRef(0);
-  const marginRef = useRef(margin);
-  marginRef.current = margin;
+  /* dealing -> answering -> revealed | failed: see sprQuiz in machines.js */
+  const [quiz, send] = useReducer(M.sprQuiz.reduce, undefined, M.sprQuiz.initial);
+  const q = quiz.q;
 
-  const deal = useCallback(async (sSel, oSel) => {
-    const my = ++gen.current;
-    setPhase(0); setChoice(null); setErr(null); setQ(null);
-    setQnum((n) => n + 1);
-    const spr = sSel || Math.round((3 + Math.random() * 7) * 2) / 2;
-    const nopp = oSel || 1 + Math.floor(Math.random() * 5);
-    const off = (Math.random() < 0.5 ? 1 : -1) * marginRef.current;
-    try {
-      const rf = await (await fetch("/api/random?street=3&count=1")).json();
-      if (rf.error) { if (my === gen.current) setErr(rf.error); return; }
-      const params = new URLSearchParams({ board: rf.board, spr, opp: nopp,
-        offset: off, pot: 10 });
-      const j = await (await fetch("/api/sprquiz?" + params)).json();
-      if (my !== gen.current) return;
-      if (j.error) { setErr(j.error); return; }
-      setQ(j);
-      setPhase(1);
-    } catch {
-      if (my === gen.current) setErr("server unreachable — is plo5web.exe running?");
-    }
-  }, []);
-
-  useEffect(() => { deal(sprSel, noppSel); /* eslint-disable-line */ }, []);
-
-  const answer = (shove) => {
-    if (phase !== 1 || !q) return;
-    const good = q.equity >= q.eqNeeded;
-    setChoice(shove);
-    setStats((s) => {
-      const ok = shove === good;
-      const streak = ok ? s.streak + 1 : 0;
-      return { n: s.n + 1, right: s.right + (ok ? 1 : 0),
-               streak, best: Math.max(s.best, streak) };
-    });
-    setPhase(2);
-  };
-
-  const kb = useRef(null);
-  kb.current = (ev) => {
-    if (ev.target.tagName === "INPUT") return;
-    const k = ev.key.toLowerCase();
-    if (phase === 1 && k === "s") answer(true);
-    else if (phase === 1 && k === "f") answer(false);
-    else if (phase === 2 && (ev.key === "Enter" || k === " ")) deal(sprSel, noppSel);
-  };
+  /* every DEAL bumps `req`; the settings in effect at that moment apply */
   useEffect(() => {
-    const onKey = (ev) => kb.current(ev);
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, []);
+    const req = quiz.req;
+    const spr = sprSel || Math.round((3 + Math.random() * 7) * 2) / 2;
+    const nopp = noppSel || 1 + Math.floor(Math.random() * 5);
+    const off = (Math.random() < 0.5 ? 1 : -1) * margin;
+    api("/api/random", { street: 3, count: 1 })
+      .then((rf) => api("/api/sprquiz", { board: rf.board, spr, opp: nopp, offset: off, pot: 10 }))
+      .then(
+        (dealt) => send({ type: "DEALT", req, q: dealt }),
+        (e) => send({ type: "DEAL_FAILED", req, error: plainError(e) }));
+    // eslint-disable-next-line
+  }, [quiz.req]);
+
+  const deal = () => send({ type: "DEAL" });
+  const answer = (shove) => send({ type: "ANSWER", shove });
+
+  useWindowKey((ev) => {
+    if (ev.target.tagName === "INPUT" || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const k = ev.key.toLowerCase();
+    if (quiz.status === "answering" && (k === "s" || k === "f")) {
+      answer(k === "s");
+    } else if ((quiz.status === "revealed" || quiz.status === "failed") &&
+               (ev.key === "Enter" || k === " ") && !isKeyboardFocusedButton(ev.target)) {
+      ev.preventDefault();    /* a mouse-focused button must not fire as well */
+      deal();
+    }
+  }, true);
 
   const heroIds = q ? strToIds(q.hand) : null;
   const flopIds = q ? strToIds(q.board) : null;
-  const good = q ? q.equity >= q.eqNeeded : false;
-  const correct = choice != null && choice === good;
+  const good = q ? M.sprShouldShove(q) : false;
+  const correct = quiz.status === "revealed" && quiz.choice === good;
+  const stats = quiz.stats;
 
-  return html`<div>
-    <h3>Stack-off quiz — Question ${qnum}</h3>
+  return html`<div data-quiz="spr" data-state=${quiz.status}>
+    <h3>Stack-off quiz — Question ${quiz.qnum}</h3>
     <div className="qstats">
       ${stats.n > 0
         ? `answered ${stats.n} · correct ${stats.right} (${(100 * stats.right / stats.n).toFixed(0)}%) · streak ${stats.streak} · best ${stats.best}`
@@ -448,13 +502,13 @@ function SprQuiz() {
       <div className="seg mini">
         ${[0, 3, 5, 7, 10].map((v) => html`<button key=${v}
           className=${sprSel === v ? "on" : ""}
-          onClick=${() => { setSprSel(v); deal(v, noppSel); }}>${v === 0 ? "Rnd" : v}</button>`)}
+          onClick=${() => { setSprSel(v); deal(); }}>${v === 0 ? "Rnd" : v}</button>`)}
       </div>
       <span className="qseglbl">Opponents</span>
       <div className="seg mini">
         ${[0, 1, 2, 3, 4, 5].map((i) => html`<button key=${i}
           className=${noppSel === i ? "on" : ""}
-          onClick=${() => { setNoppSel(i); deal(sprSel, i); }}>${i === 0 ? "Rnd" : i}</button>`)}
+          onClick=${() => { setNoppSel(i); deal(); }}>${i === 0 ? "Rnd" : i}</button>`)}
       </div>
       <label className="qmargin">
         hands dealt
@@ -466,8 +520,11 @@ function SprQuiz() {
       </label>
     </div>
 
-    ${err && html`<div className="errbox" style=${{ textAlign: "left" }}>${err}</div>`}
-    ${phase === 0 && !err && html`<div className="qcomputing" style=${{ margin: "44px 0" }}>
+    ${quiz.status === "failed" && html`<div style=${{ textAlign: "left" }}>
+      <div className="errbox" role="alert">${quiz.error.message}</div>
+      <button className="btn primary" style=${{ marginTop: 12 }} onClick=${deal}>Try again · Enter</button>
+    </div>`}
+    ${quiz.status === "dealing" && html`<div className="qcomputing" style=${{ margin: "44px 0" }}>
       <span className="spin" />dealing a hand near the stack-off point…</div>`}
 
     ${q && html`
@@ -479,12 +536,12 @@ function SprQuiz() {
       </div>
       <${QCards} ids=${heroIds} />
 
-      ${phase === 1 && html`<div className="qanswers">
+      ${quiz.status === "answering" && html`<div className="qanswers">
         <button className="btn primary" onClick=${() => answer(true)}>Stack off · S</button>
         <button className="btn" onClick=${() => answer(false)}>Fold · F</button>
       </div>`}
 
-      ${phase === 2 && html`<div className="qreveal">
+      ${quiz.status === "revealed" && html`<div className="qreveal">
         <div className=${"qbig " + (correct ? "qgood" : "qbad")}>
           ${correct ? "Correct" : "Wrong"} — ${good ? "stack off" : "fold"}
         </div>
@@ -506,7 +563,7 @@ function SprQuiz() {
             : ""}
         </div>
         <button className="btn primary" style=${{ marginTop: 14 }}
-          onClick=${() => deal(sprSel, noppSel)}>Next hand · Enter</button>
+          onClick=${deal}>Next hand · Enter</button>
       </div>`}
     `}
   </div>`;
@@ -514,13 +571,9 @@ function SprQuiz() {
 
 function QuizModal({ onClose }) {
   const [mode, setMode] = useState("eq");
-  useEffect(() => {
-    const onKey = (ev) => { if (ev.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  useWindowKey((ev) => { if (ev.key === "Escape") onClose(); });
   return html`<div className="overlay" onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
-    <div className="modal quiz">
+    <div className="modal quiz" data-overlay="quiz">
       <button className="btn small ghost close" onClick=${onClose}>Close</button>
       <div className="qmodebar">
         <div className="seg mini">
@@ -537,341 +590,185 @@ function QuizModal({ onClose }) {
 /* Main app                                                            */
 /* ------------------------------------------------------------------ */
 
+/* which street filters are set but cannot narrow on the current board */
+function chainNote(stages) {
+  const idle = stages.filter((st) => st.set && !st.effective).map((st) => st.street);
+  if (idle.length === 0) return null;
+  if (idle.length === 2) return "flop + turn filters are not in effect on this board — each narrows from the next street on";
+  return idle[0] === "flop"
+    ? "flop filter is not in effect on this board — it narrows from the turn on"
+    : "turn filter is not in effect on this board — it narrows on the river";
+}
+
 function App() {
-  const [players, setPlayers] = useState([newPlayer(), newPlayer()]);
-  const [board, setBoard] = useState(Array(5).fill(null));
-  const [board2, setBoard2] = useState(Array(5).fill(null));
-  const [dead, setDead] = useState(Array(8).fill(null));
-  const [dbl, setDbl] = useState(false);
+  /* players, boards, dead cards, cursor: one reducer, one consistent step
+   * per user action (tableReduce / tableInvariants in machines.js) */
+  const [table, dispatch] = useReducer(M.tableReduce, undefined, M.tableInitial);
   const [prec, setPrec] = useState(1);
   const [auto, setAuto] = useState(false);
   const [buildRanks, setBuildRanks] = useState(true);
-  const [active, setActive] = useState({ zone: "p", p: 0, i: 0 });
-  const [selP, setSelP] = useState(0);
-  const [result, setResult] = useState(null);
-  const [resultQuery, setResultQuery] = useState(null);
-  const [calculating, setCalculating] = useState(false);
-  const [error, setError] = useState(null);
-  const [status, setStatus] = useState({ ranks: false, ncpu: 1, categories: [] });
-  const [htModal, setHtModal] = useState(false);
-  const [quiz, setQuiz] = useState(false);
-  const [toast, setToast] = useState(null);
-  const pendRank = useRef(-1);
-  const reqId = useRef(0);
+  const [overlay, setOverlay] = useState(null);         /* null | "handTypes" | "quiz" */
+  const [entry, setEntry] = useState(M.cardEntry.initial); /* keyboard: rank waiting for a suit */
+  const [toast, showToast] = useToast(1800);
 
-  /* tools state */
+  /* request/response slots — each one is a `remote` machine */
+  const [status, runStatus] = useRemote();   /* engine status */
+  const [calc, runCalc] = useRemote();       /* equity calculation */
+  const [lookup, runLookup] = useRemote();   /* pct -> hand */
+  const [finder, runFinder] = useRemote();   /* equity -> hand */
+
   const [pctQ, setPctQ] = useState(30);
-  const [pctHand, setPctHand] = useState(null);
   const [eqQ, setEqQ] = useState(55);
-  const [eqHand, setEqHand] = useState(null);
-  const [eqBusy, setEqBusy] = useState(false);
 
-  useEffect(() => {
-    fetch("/api/status").then((r) => r.json()).then(setStatus).catch(() => {});
-  }, []);
+  const { players, board, board2, dead, dbl, active, selP } = table;
 
-  /* ---- card occupancy ---- */
-  const usedSet = useMemo(() => {
-    const s = new Set();
-    for (const p of players) if (p.mode === "hand") for (const c of p.cards) if (c != null) s.add(c);
-    for (const c of board) if (c != null) s.add(c);
-    if (dbl) for (const c of board2) if (c != null) s.add(c);
-    for (const c of dead) if (c != null) s.add(c);
-    return s;
-  }, [players, board, board2, dead, dbl]);
+  const loadStatus = useCallback(() => runStatus("status", () => api("/api/status")), [runStatus]);
+  useEffect(() => { loadStatus(); }, [loadStatus]);
 
-  const removeCard = useCallback((id) => {
-    setPlayers((ps) => ps.map((p) => p.mode === "hand" && p.cards.includes(id)
-      ? { ...p, cards: p.cards.map((c) => (c === id ? null : c)) } : p));
-    setBoard((b) => b.map((c) => (c === id ? null : c)));
-    setBoard2((b) => b.map((c) => (c === id ? null : c)));
-    setDead((b) => b.map((c) => (c === id ? null : c)));
-  }, []);
+  /* until the engine has answered, "is the rank table there?" is unknown
+   * (null), which is not the same as missing */
+  const info = status.data;
+  const ranks = info ? !!info.ranks : null;
+  const cats = info && info.categories && info.categories.length ? info.categories : DEFAULT_CATEGORIES;
+  const precs = info && info.presets && info.presets.length === 3 ? info.presets : PRECISIONS;
 
-  /* deal order: hand players' slots, board A, board B (double) */
-  const nextActive = useCallback((from) => {
-    const order = [];
-    players.forEach((p, pi) => {
-      if (p.mode === "hand")
-        for (let i = 0; i < 5; i++) order.push({ zone: "p", p: pi, i, filled: p.cards[i] != null });
-    });
-    for (let i = 0; i < 5; i++) order.push({ zone: "b", i, filled: board[i] != null });
-    if (dbl) for (let i = 0; i < 5; i++) order.push({ zone: "b2", i, filled: board2[i] != null });
+  /* ---- derived table facts ---- */
+  const usedSet = useMemo(() => M.usedCards(table), [table]);
+  const ctx = useMemo(() => M.tableContext(table), [table]);
+  const blocked = useMemo(() => M.validateTable(table, { ranks }), [table, ranks]);
 
-    if (from && from.zone === "d") {
-      for (let i = from.i + 1; i < 8; i++) if (dead[i] == null) return { zone: "d", i };
-      return null;
-    }
-    let idx = -1;
-    if (from)
-      idx = order.findIndex((o) => o.zone === from.zone && o.i === from.i &&
-        (from.zone !== "p" || o.p === from.p));
-    for (let k = idx + 1; k < order.length; k++)
-      if (!order[k].filled) return { zone: order[k].zone, p: order[k].p, i: order[k].i };
-    return null;
-  }, [players, board, board2, dead, dbl]);
+  const query = useMemo(() => (blocked ? null : M.equityQuery(table, {
+    trials: precs[prec].trials,
+    maxenum: precs[prec].maxenum,
+    buildRanks,
+    seed: 3141592,
+  })), [table, blocked, precs, prec, buildRanks]);
 
-  const assignCard = useCallback((id) => {
-    if (usedSet.has(id)) { removeCard(id); return; }
-    if (!active) return;
-    if (active.zone === "p") {
-      const p = players[active.p];
-      if (!p || p.mode !== "hand") return;
-      setPlayers((ps) => ps.map((pp, i) => i === active.p
-        ? { ...pp, cards: pp.cards.map((c, j) => (j === active.i ? id : c)) } : pp));
-      setSelP(active.p);
-    } else if (active.zone === "b") {
-      setBoard((b) => b.map((c, j) => (j === active.i ? id : c)));
-    } else if (active.zone === "b2") {
-      setBoard2((b) => b.map((c, j) => (j === active.i ? id : c)));
-    } else if (active.zone === "d") {
-      setDead((b) => b.map((c, j) => (j === active.i ? id : c)));
-    }
-    /* advance is computed on the next render's state via effect below */
-    setAdvanceFrom({ ...active });
-  }, [usedSet, active, players, removeCard]);
-
-  const [advanceFrom, setAdvanceFrom] = useState(null);
-  useEffect(() => {
-    if (!advanceFrom) return;
-    setActive(nextActive(advanceFrom));
-    setAdvanceFrom(null);
-  }, [advanceFrom, nextActive]);
-
-  /* ---- keyboard entry ---- */
-  useEffect(() => {
-    const onKey = (ev) => {
-      if (quiz) return;
-      if (ev.target.tagName === "INPUT" || ev.target.tagName === "SELECT") return;
-      if (ev.key === "Enter") { calcRef.current(); return; }
-      if (ev.key === "Delete" || ev.key === "Backspace") {
-        if (active) {
-          if (active.zone === "p") setPlayers((ps) => ps.map((pp, i) => i === active.p
-            ? { ...pp, cards: pp.cards.map((c, j) => (j === active.i ? null : c)) } : pp));
-          else if (active.zone === "b") setBoard((b) => b.map((c, j) => (j === active.i ? null : c)));
-          else if (active.zone === "b2") setBoard2((b) => b.map((c, j) => (j === active.i ? null : c)));
-          else if (active.zone === "d") setDead((b) => b.map((c, j) => (j === active.i ? null : c)));
-        }
-        return;
-      }
-      const ch = ev.key.toLowerCase();
-      const si = SUITS.indexOf(ch);
-      if (pendRank.current >= 0 && si >= 0) {
-        const id = pendRank.current * 4 + si;
-        pendRank.current = -1;
-        if (!usedSet.has(id)) assignCard(id);
-        return;
-      }
-      const ri = RANKS.indexOf(ch.toUpperCase());
-      if (ri >= 0) pendRank.current = ri;
-      if (ev.key === "Escape") pendRank.current = -1;
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [active, usedSet, assignCard, quiz]);
-
-  /* ---- spec building + validation ---- */
-  const boardStr = cardsToStr(board);
-  const board2Str = dbl ? cardsToStr(board2) : "";
-  const deadStr = cardsToStr(dead);
-  const nb = boardStr.length / 2, nb2 = board2Str.length / 2;
-
-  const playerSpec = (p) => {
-    if (p.mode === "random") return "random";
-    if (p.mode === "range") {
-      const f = p.chain[0], t = p.chain[1];
-      const fOn = f.lo > 0 || f.hi < 100, tOn = t.lo > 0 || t.hi < 100;
-      let s = "";
-      if (!dbl && tOn) s = `${f.lo}-${f.hi}>${t.lo}-${t.hi}>`;
-      else if (!dbl && fOn) s = `${f.lo}-${f.hi}>`;
-      return s + `${p.lo}-${p.hi}`;
-    }
-    return cardsToStr(p.cards);
-  };
-
-  const hint = useMemo(() => {
-    if (nb === 1 || nb === 2) return `Board${dbl ? " A" : ""} needs 3, 4 or 5 cards (or none)`;
-    if (dbl && (nb2 === 1 || nb2 === 2)) return "Board B needs 3, 4 or 5 cards (or none)";
-    for (let i = 0; i < players.length; i++) {
-      const p = players[i];
-      if (p.mode === "hand") {
-        const n = p.cards.filter((c) => c != null).length;
-        if (n < 5) return `Player ${i + 1} needs ${5 - n} more card${n === 4 ? "" : "s"} — click the deck or type e.g. A then H for A${SUITSYM.h}`;
-      } else if (p.mode === "range") {
-        if (p.hi <= p.lo) return `Player ${i + 1}: empty range`;
-        if (p.chain[0].hi <= p.chain[0].lo || p.chain[1].hi <= p.chain[1].lo)
-          return `Player ${i + 1}: empty street filter`;
-        if (nb === 0 && (!dbl || nb2 === 0) && !status.ranks)
-          return "Preflop ranges need the rank table (plo5calc --gen-ranks)";
-        if (dbl && (nb > 0) !== (nb2 > 0))
-          return "Double-board ranges need both boards set (or both empty)";
-      }
-    }
-    return null;
-  }, [players, nb, nb2, dbl, status.ranks]);
-
-  const precs = status.presets && status.presets.length === 3
-    ? status.presets : PRECISIONS;
-
-  const query = useMemo(() => {
-    if (hint) return null;
-    const q = new URLSearchParams({
-      players: players.map(playerSpec).join(","),
-      board: boardStr, board2: board2Str, dead: deadStr,
-      double: dbl ? 1 : 0,
-      trials: precs[prec].trials,
-      maxenum: precs[prec].maxenum,
-      buildranks: buildRanks ? 1 : 0,
-      seed: 3141592,
-    });
-    return q.toString();
-    // eslint-disable-next-line
-  }, [players, boardStr, board2Str, deadStr, dbl, prec, buildRanks, hint, precs]);
-
-  const stale = result != null && query != null && query !== resultQuery;
+  /* loading | blocked | failed | fresh | stale | empty, plus what to show */
+  const view = calcView(calc, query);
+  const result = view.result;
 
   /* ---- calculate ---- */
-  const calculate = useCallback(async () => {
+  const calculate = () => {
     if (!query) return;
-    const my = ++reqId.current;
-    setCalculating(true);
-    setError(null);
-    try {
-      const r = await fetch("/api/equity?" + query);
-      const j = await r.json();
-      if (my !== reqId.current) return;
-      if (j.error) setError(j.error);
-      else { setResult(j); setResultQuery(query); }
-    } catch (e) {
-      if (my === reqId.current) setError("server unreachable — is plo5web.exe still running?");
-    } finally {
-      if (my === reqId.current) setCalculating(false);
-    }
-  }, [query]);
+    if (calc.status === "loading" && calc.key === query) return;   /* already on its way */
+    /* remember what the numbers were computed for: labels in Copy and in
+     * the hand-types window must not follow later edits of the table */
+    const input = {
+      specs: players.map((p) => M.playerSpec(p, dbl)),
+      boardStr: ctx.boardStr, board2Str: ctx.board2Str, dbl,
+    };
+    runCalc(query, () => api("/api/equity", query).then((j) => ({ ...j, input })));
+  };
   const calcRef = useRef(calculate);
-  useEffect(() => { calcRef.current = calculate; }, [calculate]);
+  calcRef.current = calculate;
 
-  /* auto mode: debounce */
+  /* auto mode: debounced, and one request at a time — the engine works
+   * through requests in order, so sending the next one early only makes
+   * it compute answers nobody is waiting for */
   useEffect(() => {
-    if (!auto || !query || query === resultQuery) return;
+    if (!auto || !query || calc.status === "loading") return;
+    if (calc.dataKey === query) return;                              /* already shown */
+    if (calc.status === "failed" && calc.key === query) return;      /* failed: wait for a change */
     const t = setTimeout(() => calcRef.current(), 350);
     return () => clearTimeout(t);
-  }, [auto, query, resultQuery]);
+  }, [auto, query, calc.status, calc.key, calc.dataKey]);
+
+  /* ---- keyboard entry ---- */
+  useWindowKey((ev) => {
+    if (overlay) return;
+    const tag = ev.target && ev.target.tagName;
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    if (ev.key === "Enter") {
+      if (isKeyboardFocusedButton(ev.target)) return;
+      ev.preventDefault();    /* a mouse-focused button must not fire as well */
+      calculate();
+      return;
+    }
+    if (ev.key === "Delete" || ev.key === "Backspace") {
+      dispatch({ type: "CLEAR_ACTIVE" });
+      return;
+    }
+    const step = M.cardEntryKey(entry, ev.key, { ctrl: ev.ctrlKey, meta: ev.metaKey, alt: ev.altKey });
+    if (step.state !== entry) setEntry(step.state);
+    if (step.card != null) dispatch({ type: "PLACE_CARD", id: step.card });
+  });
 
   /* ---- tools ---- */
-  useEffect(() => {
-    const t = setTimeout(async () => {
-      try {
-        const q = new URLSearchParams({ pct: pctQ, board: nb >= 3 ? boardStr : "",
-          board2: dbl && nb2 >= 3 ? board2Str : "" });
-        const j = await (await fetch("/api/lookup?" + q)).json();
-        setPctHand(j.error ? null : j);
-      } catch { setPctHand(null); }
-    }, 350);
-    return () => clearTimeout(t);
-  }, [pctQ, boardStr, board2Str, nb, nb2, dbl]);
+  const lookupKey = useMemo(() => new URLSearchParams({
+    pct: pctQ,
+    board: ctx.nb >= 3 ? ctx.boardStr : "",
+    board2: dbl && ctx.nb2 >= 3 ? ctx.board2Str : "",
+  }).toString(), [pctQ, ctx, dbl]);
 
-  const findEq = async () => {
-    setEqBusy(true);
-    setEqHand(null);
-    try {
-      const q = new URLSearchParams({ target: eqQ, board: boardStr,
-        board2: dbl ? board2Str : "", double: dbl ? 1 : 0 });
-      const j = await (await fetch("/api/findeq?" + q)).json();
-      setEqHand(j.error ? { error: j.error } : j);
-    } catch { setEqHand({ error: "request failed" }); }
-    setEqBusy(false);
+  useEffect(() => {
+    const t = setTimeout(() => runLookup(lookupKey, () => api("/api/lookup", lookupKey)), 350);
+    return () => clearTimeout(t);
+  }, [lookupKey, runLookup]);
+  const lookupView = remoteView(lookup, lookupKey);   /* fresh = hand is for the current board */
+
+  /* a found hand belongs to the board it was searched on */
+  const finderCtx = `${ctx.boardStr}|${ctx.board2Str}|${dbl ? 1 : 0}`;
+  const finderBusy = finder.status === "loading";
+  const finderFresh = !!finder.data && finder.data.ctxKey === finderCtx;
+  const findEq = () => {
+    if (finderBusy) return;
+    const ctxKey = finderCtx;
+    runFinder(`${ctxKey}|${eqQ}`, () => api("/api/findeq", {
+      target: eqQ, board: ctx.boardStr, board2: ctx.board2Str, double: dbl ? 1 : 0,
+    }).then((j) => ({ ...j, ctxKey })));
   };
 
   const randomBoard = async (street) => {
-    const used = [];
-    for (const p of players) if (p.mode === "hand") for (const c of p.cards) if (c != null) used.push(c);
-    for (const c of dead) if (c != null) used.push(c);
-    const q = new URLSearchParams({ street, count: dbl ? 2 : 1,
-      used: used.map(idToStr).join("") });
+    const held = [...M.usedCards({ ...table, board: [], board2: [] })];
     try {
-      const j = await (await fetch("/api/random?" + q)).json();
-      if (j.error) return;
-      const b = strToIds(j.board) || [];
-      setBoard(Array(5).fill(null).map((_, i) => b[i] ?? null));
-      if (dbl) {
-        const b2 = strToIds(j.board2) || [];
-        setBoard2(Array(5).fill(null).map((_, i) => b2[i] ?? null));
-      }
-    } catch {}
+      const j = await api("/api/random", { street, count: dbl ? 2 : 1, used: held.map(idToStr).join("") });
+      /* dropped by the reducer if the table changed under the request */
+      dispatch({ type: "SET_BOARDS", dbl, board: strToIds(j.board) || [], board2: strToIds(j.board2) || [] });
+    } catch (e) {
+      showToast(e.message);
+    }
   };
 
-  const dealTo = (handStr, pi) => {
-    const ids = strToIds(handStr);
-    if (!ids || ids.length !== 5) return;
-    for (const id of ids) removeCard(id);
-    setPlayers((ps) => ps.map((p, i) => i === pi
-      ? { ...p, mode: "hand", cards: [...ids] } : p));
-    setSelP(pi);
-  };
+  const dealTo = (handStr, pi) => dispatch({ type: "DEAL_HAND", p: pi, ids: strToIds(handStr) });
 
-  const copyResults = () => {
+  const copyResults = async () => {
     if (!result) return;
-    const lines = players.map((p, i) =>
-      `P${i + 1} ${playerSpec(p).padEnd(16)} equity ${result.equity[i].toFixed(2)}%` +
+    const inp = result.input;
+    const lines = inp.specs.map((spec, i) =>
+      `P${i + 1} ${spec.padEnd(16)} equity ${result.equity[i].toFixed(2)}%` +
       `  win ${result.win[i].toFixed(2)}%  tie ${result.tie[i].toFixed(2)}%`);
-    if (boardStr) lines.push(`board ${boardStr}`);
-    if (dbl && board2Str) lines.push(`board B ${board2Str}`);
+    if (inp.boardStr) lines.push(`board ${inp.boardStr}`);
+    if (inp.dbl && inp.board2Str) lines.push(`board B ${inp.board2Str}`);
     lines.push(result.exact ? `(exact, ${fmtInt(result.samples)} runouts)`
                             : `(Monte Carlo, ${fmtInt(result.samples)} trials)`);
-    navigator.clipboard.writeText(lines.join("\n"));
-    setToast("Copied to clipboard");
-    setTimeout(() => setToast(null), 1800);
+    showToast((await copyText(lines.join("\n"))) ? "Copied to clipboard" : "Could not copy — clipboard unavailable");
   };
 
   /* ---- mutators ---- */
-  const setPlayerCount = (n) => {
-    setPlayers((ps) => {
-      const out = ps.slice(0, n);
-      while (out.length < n) out.push(newPlayer());
-      return out;
-    });
-    if (selP >= n) setSelP(0);
-  };
+  const setPlayerCount = (n) => dispatch({ type: "SET_PLAYER_COUNT", n });
+  const setMode = (p, mode) => dispatch({ type: "SET_MODE", p, mode });
+  const patchPlayer = (p, patch) => dispatch({ type: "PATCH_PLAYER", p, patch });
+  const setActive = (slot) => dispatch({ type: "SET_ACTIVE", slot });
+  const isActive = (zone, i, p) => M.sameSlot(active, { zone, i, p });
+  const pendingRank = entry.status === "awaitingSuit" ? entry.rank : null;
 
-  const setMode = (pi, mode) => {
-    setPlayers((ps) => ps.map((p, i) => i === pi
-      ? { ...p, mode, cards: mode === "hand" ? p.cards : [null, null, null, null, null] } : p));
-    if (mode === "hand") setActive({ zone: "p", p: pi, i: 0 });
-    setSelP(pi);
-  };
-
-  const patchPlayer = (pi, patch) =>
-    setPlayers((ps) => ps.map((p, i) => (i === pi ? { ...p, ...patch } : p)));
-
-  const clearPlayer = (pi) => {
-    setPlayers((ps) => ps.map((p, i) => i === pi
-      ? { ...p, cards: [null, null, null, null, null] } : p));
-    setActive({ zone: "p", p: pi, i: 0 });
-  };
-
-  const clearAll = () => {
-    setPlayers((ps) => ps.map((p) => ({ ...p, cards: [null, null, null, null, null] })));
-    setBoard(Array(5).fill(null));
-    setBoard2(Array(5).fill(null));
-    setDead(Array(8).fill(null));
-    setActive({ zone: "p", p: 0, i: 0 });
-  };
-
-  const toggleDbl = (v) => {
-    setDbl(v);
-    if (!v) setBoard2(Array(5).fill(null));
-  };
-
-  const isActive = (zone, i, p) =>
-    active && active.zone === zone && active.i === i && (zone !== "p" || active.p === p);
-
-  const cats = status.categories.length ? status.categories :
-    ["High Card", "Pair", "Two Pair", "Trips", "Straight", "Flush", "Full House", "Quads", "Straight Flush"];
+  /* state snapshot for the console, tests and tools: PLO5.getState() */
+  useEffect(() => {
+    window.PLO5 = {
+      machines: M,
+      getState: () => ({
+        table, context: ctx, blocked, query,
+        calc: { ...calc, phase: view.phase, outdated: view.outdated },
+        status, lookup, finder, overlay, cardEntry: entry, auto, precision: precs[prec],
+      }),
+    };
+  });
 
   /* ------------------------------------------------------------------ */
 
-  return html`<div className="app">
+  return html`<div className="app" data-calc=${view.phase} data-blocked=${blocked ? blocked.code : null}
+      data-dist=${ctx.dist || "none"} data-double=${dbl ? "1" : "0"} data-overlay=${overlay}>
     <div className="topbar">
       <div className="brand">
         <img src="/logo.svg" alt="" />
@@ -881,8 +778,8 @@ function App() {
         </div>
       </div>
       <div className="seg">
-        <button className=${!dbl ? "on" : ""} onClick=${() => toggleDbl(false)}>Single board</button>
-        <button className=${dbl ? "on" : ""} onClick=${() => toggleDbl(true)}>Double board · split</button>
+        <button className=${!dbl ? "on" : ""} onClick=${() => dispatch({ type: "SET_DOUBLE", on: false })}>Single board</button>
+        <button className=${dbl ? "on" : ""} onClick=${() => dispatch({ type: "SET_DOUBLE", on: true })}>Double board · split</button>
       </div>
       <select value=${prec} onChange=${(e) => setPrec(+e.target.value)}>
         ${precs.map((p, i) => html`<option key=${i} value=${i}>${p.name} — ${fmtInt(p.trials)} trials</option>`)}
@@ -890,9 +787,9 @@ function App() {
       <label className="check">
         <input type="checkbox" checked=${auto} onChange=${(e) => setAuto(e.target.checked)} /> Auto
       </label>
-      <button className="btn" onClick=${() => setQuiz(true)}>Quiz</button>
-      <button className="btn primary" disabled=${!!hint} onClick=${calculate}>
-        ${calculating && html`<span className="spin" />`}Calculate
+      <button className="btn" onClick=${() => setOverlay("quiz")}>Quiz</button>
+      <button className="btn primary" disabled=${!!blocked} onClick=${calculate}>
+        ${view.phase === "loading" && html`<span className="spin" />`}Calculate
       </button>
     </div>
 
@@ -910,22 +807,25 @@ function App() {
             <div className="boardgroup">
               <div className="lbl">${dbl ? "Board A" : "Board"}</div>
               <div className="cardrow">
-                ${board.map((c, i) => html`<${Slot} key=${i} card=${c}
-                  active=${isActive("b", i)} onClick=${() => setActive({ zone: "b", i })} />`)}
+                ${board.map((c, i) => html`<${Slot} key=${i} card=${c} name=${"b:" + i}
+                  active=${isActive("b", i)} pending=${pendingRank}
+                  onClick=${() => setActive({ zone: "b", i })} />`)}
               </div>
             </div>
             ${dbl && html`<div className="boardgroup">
               <div className="lbl">Board B</div>
               <div className="cardrow">
-                ${board2.map((c, i) => html`<${Slot} key=${i} card=${c}
-                  active=${isActive("b2", i)} onClick=${() => setActive({ zone: "b2", i })} />`)}
+                ${board2.map((c, i) => html`<${Slot} key=${i} card=${c} name=${"b2:" + i}
+                  active=${isActive("b2", i)} pending=${pendingRank}
+                  onClick=${() => setActive({ zone: "b2", i })} />`)}
               </div>
             </div>`}
             <div className="boardgroup">
               <div className="lbl">Dead</div>
               <div className="cardrow">
-                ${dead.map((c, i) => html`<${Slot} key=${i} card=${c}
-                  active=${isActive("d", i)} onClick=${() => setActive({ zone: "d", i })} />`)}
+                ${dead.map((c, i) => html`<${Slot} key=${i} card=${c} name=${"d:" + i}
+                  active=${isActive("d", i)} pending=${pendingRank}
+                  onClick=${() => setActive({ zone: "d", i })} />`)}
               </div>
             </div>
           </div>
@@ -934,23 +834,25 @@ function App() {
         <div className="panel">
           <h2>Players
             <span className="seg mini" style=${{ marginLeft: 4 }}>
-              <button onClick=${() => players.length > 2 && setPlayerCount(players.length - 1)}>−</button>
+              <button onClick=${() => setPlayerCount(players.length - 1)}>−</button>
               <button className="on">${players.length}</button>
-              <button onClick=${() => players.length < 6 && setPlayerCount(players.length + 1)}>+</button>
+              <button onClick=${() => setPlayerCount(players.length + 1)}>+</button>
             </span>
             <span className="spacer" />
             ${result && html`<span style=${{ color: "var(--text-dim)", fontWeight: 500, textTransform: "none", letterSpacing: 0 }}>
               ${result.exact ? `Exact — ${fmtInt(result.samples)} runouts` : `Monte Carlo — ${fmtInt(result.samples)} trials`} · ${result.ms.toFixed(0)} ms
             </span>`}
             <button className="btn small ghost" onClick=${copyResults} disabled=${!result}>Copy</button>
-            <button className="btn small ghost" onClick=${() => setHtModal(true)} disabled=${!result}>Hand types</button>
-            <button className="btn small ghost" onClick=${clearAll}>Clear all</button>
+            <button className="btn small ghost" onClick=${() => setOverlay("handTypes")} disabled=${!result}>Hand types</button>
+            <button className="btn small ghost" onClick=${() => dispatch({ type: "CLEAR_ALL" })}>Clear all</button>
           </h2>
 
           ${players.map((p, pi) => {
             const color = PCOLORS[pi];
-            const res = result && !error && pi < result.equity.length ? result : null;
-            return html`<div className="player" key=${pi}>
+            const res = result && pi < result.equity.length ? result : null;
+            const stages = p.mode === "range" && !dbl ? M.chainStages(p, ctx) : null;
+            const note = stages && chainNote(stages);
+            return html`<div className="player" key=${pi} data-player=${pi} data-mode=${p.mode}>
               <div className=${"pname p" + pi}>P${pi + 1}</div>
               <div className="seg mini" style=${{ alignSelf: "start", marginTop: 14 }}>
                 <button className=${p.mode === "hand" ? "on" : ""} onClick=${() => setMode(pi, "hand")}>Hand</button>
@@ -960,45 +862,46 @@ function App() {
 
               <div className="pcontent">
                 ${p.mode === "hand" && html`<div className="cardrow">
-                  ${p.cards.map((c, i) => html`<${Slot} key=${i} card=${c}
-                    active=${isActive("p", i, pi)}
-                    onClick=${() => { setActive({ zone: "p", p: pi, i }); setSelP(pi); }} />`)}
-                  ${res && res.pct && res.pct[pi] != null &&
+                  ${p.cards.map((c, i) => html`<${Slot} key=${i} card=${c} name=${"p" + pi + ":" + i}
+                    active=${isActive("p", i, pi)} pending=${pendingRank}
+                    onClick=${() => setActive({ zone: "p", p: pi, i })} />`)}
+                  ${res && !view.outdated && res.pct && res.pct[pi] != null &&
                     html`<span className="chip">pct ${res.pct[pi].toFixed(1)}</span>`}
                 </div>`}
                 ${p.mode === "range" && html`<div>
                   <div className="rangebar">
                     <input type="number" min="0" max="100" value=${p.lo}
-                      onChange=${(e) => patchPlayer(pi, { lo: Math.max(0, Math.min(100, +e.target.value || 0)) })} />
+                      onChange=${(e) => patchPlayer(pi, { lo: e.target.value })} />
                     <span style=${{ color: "var(--text-dim)" }}>–</span>
                     <input type="number" min="0" max="100" value=${p.hi}
-                      onChange=${(e) => patchPlayer(pi, { hi: Math.max(0, Math.min(100, +e.target.value || 0)) })} />
+                      onChange=${(e) => patchPlayer(pi, { hi: e.target.value })} />
                     <span style=${{ color: "var(--text-dim)", fontSize: 12 }}>pctile</span>
                   </div>
                   <${RangeSlider} lo=${p.lo} hi=${p.hi} color=${color}
                     onChange=${(lo, hi) => patchPlayer(pi, { lo, hi })} />
-                  ${!dbl && html`<div className="chainrow">
-                    <span className="tag">${(p.chain[0].lo > 0 || p.chain[0].hi < 100 || p.chain[1].lo > 0 || p.chain[1].hi < 100) ? "chained" : "filters"}</span>
+                  ${stages && html`<div className="chainrow">
+                    <span className=${"tag" + (note ? " idle" : "")}>${stages.some((st) => st.set) ? "chained" : "filters"}</span>
                     flop
-                    <input type="number" value=${p.chain[0].lo} onChange=${(e) =>
-                      patchPlayer(pi, { chain: [{ ...p.chain[0], lo: +e.target.value || 0 }, p.chain[1]] })} />
+                    <input type="number" min="0" max="100" value=${p.chain[0].lo} onChange=${(e) =>
+                      patchPlayer(pi, { chain: [{ ...p.chain[0], lo: e.target.value }, p.chain[1]] })} />
                     –
-                    <input type="number" value=${p.chain[0].hi} onChange=${(e) =>
-                      patchPlayer(pi, { chain: [{ ...p.chain[0], hi: +e.target.value || 0 }, p.chain[1]] })} />
+                    <input type="number" min="0" max="100" value=${p.chain[0].hi} onChange=${(e) =>
+                      patchPlayer(pi, { chain: [{ ...p.chain[0], hi: e.target.value }, p.chain[1]] })} />
                     turn
-                    <input type="number" value=${p.chain[1].lo} onChange=${(e) =>
-                      patchPlayer(pi, { chain: [p.chain[0], { ...p.chain[1], lo: +e.target.value || 0 }] })} />
+                    <input type="number" min="0" max="100" value=${p.chain[1].lo} onChange=${(e) =>
+                      patchPlayer(pi, { chain: [p.chain[0], { ...p.chain[1], lo: e.target.value }] })} />
                     –
-                    <input type="number" value=${p.chain[1].hi} onChange=${(e) =>
-                      patchPlayer(pi, { chain: [p.chain[0], { ...p.chain[1], hi: +e.target.value || 0 }] })} />
+                    <input type="number" min="0" max="100" value=${p.chain[1].hi} onChange=${(e) =>
+                      patchPlayer(pi, { chain: [p.chain[0], { ...p.chain[1], hi: e.target.value }] })} />
                   </div>`}
+                  ${note && html`<div className="chainnote">${note}</div>`}
                 </div>`}
                 ${p.mode === "random" && html`<div className="random-note">random hand every trial</div>`}
               </div>
 
-              <button className="xbtn" title="Clear player" onClick=${() => clearPlayer(pi)}>×</button>
+              <button className="xbtn" title="Clear player" onClick=${() => dispatch({ type: "CLEAR_PLAYER", p: pi })}>×</button>
 
-              <div className=${"result" + (stale ? " stale" : "")}>
+              <div className=${"result" + (view.outdated ? " stale" : "")}>
                 ${res && html`
                   <div className="eqline">
                     <div className="eqbar"><div className="fill" style=${{ width: res.equity[pi] + "%", color }} /></div>
@@ -1009,48 +912,57 @@ function App() {
                     <span>tie ${res.tie[pi].toFixed(2)}%</span>
                     ${!res.exact && html`<span>± ${res.ci95[pi].toFixed(2)}%</span>`}
                   </div>
-                  <${HTMini} dist=${res.handType[pi]} cats=${cats} onClick=${() => setHtModal(true)} />
+                  <${HTMini} dist=${res.handType[pi]} cats=${cats} onClick=${() => setOverlay("handTypes")} />
                 `}
               </div>
             </div>`;
           })}
 
-          ${hint && html`<div className="hint">${hint}</div>`}
-          ${error && html`<div className="errbox">${error}</div>`}
-          ${stale && !hint && !error && !auto &&
-            html`<div className="hint">Results out of date — press <span className="kbd">Enter</span> or Calculate</div>`}
+          ${blocked && html`<div className="hint" role="status">${blocked.message}</div>`}
+          ${view.phase === "failed" && html`<div className="errbox" role="alert">${calc.error.message}</div>`}
+          ${view.phase === "stale" && !auto &&
+            html`<div className="hint" role="status">Results out of date — press <span className="kbd">Enter</span> or Calculate</div>`}
         </div>
 
         <div className="panel">
           <h2>Deck</h2>
-          <${Deck} usedSet=${usedSet} onPick=${assignCard} />
+          <${Deck} usedSet=${usedSet} onPick=${(id) => dispatch({ type: "PICK_CARD", id })} />
         </div>
       </div>
 
       <div>
         <div className="panel">
           <h2>Tools</h2>
-          <div className="toolrow">
+          <div className="toolrow" data-tool="lookup" data-state=${lookupView}>
             <span className="lbl">Pct → hand</span>
             <input type="number" min="0" max="100" value=${pctQ}
-              onChange=${(e) => setPctQ(Math.max(0, Math.min(100, +e.target.value || 0)))} />
-            ${pctHand && html`
-              <${HandText} str=${pctHand.hand} />
-              <span className="chip">${pctHand.street}</span>
-              <button className="btn small ghost" onClick=${() => dealTo(pctHand.hand, selP)}>Deal P${selP + 1}</button>`}
+              onChange=${(e) => setPctQ(M.clampPct(e.target.value))} />
+            ${lookupView !== "failed" && lookup.data && html`
+              <span className=${lookupView === "fresh" ? "" : "settling"}>
+                <${HandText} str=${lookup.data.hand} />
+              </span>
+              <span className="chip">${lookup.data.street}</span>
+              <button className="btn small ghost" disabled=${lookupView !== "fresh"}
+                onClick=${() => dealTo(lookup.data.hand, selP)}>Deal P${selP + 1}</button>`}
+            ${lookupView === "failed" && html`<span className="toolmsg">${lookup.error.message}</span>`}
           </div>
-          <div className="toolrow">
+          <div className="toolrow" data-tool="finder" data-state=${finder.status}>
             <span className="lbl">Equity → hand</span>
             <input type="number" min="0" max="100" value=${eqQ}
-              onChange=${(e) => setEqQ(Math.max(0, Math.min(100, +e.target.value || 0)))} />
-            <button className="btn small" onClick=${findEq} disabled=${eqBusy}>
-              ${eqBusy && html`<span className="spin" />`}Find
+              onChange=${(e) => setEqQ(M.clampPct(e.target.value))} />
+            <button className="btn small" onClick=${findEq} disabled=${finderBusy}>
+              ${finderBusy && html`<span className="spin" />`}Find
             </button>
-            ${eqHand && !eqHand.error && html`
-              <${HandText} str=${eqHand.hand} />
-              <span className="chip">= ${eqHand.equity.toFixed(1)}%</span>
-              <button className="btn small ghost" onClick=${() => dealTo(eqHand.hand, selP)}>Deal P${selP + 1}</button>`}
-            ${eqHand && eqHand.error && html`<span style=${{ color: "var(--danger)", fontSize: 12 }}>${eqHand.error}</span>`}
+            ${finder.status === "ready" && html`
+              <span className=${finderFresh ? "" : "settling"}
+                title=${finderFresh ? null : "found on a different board — press Find again"}>
+                <${HandText} str=${finder.data.hand} />
+              </span>
+              <span className="chip">= ${finder.data.equity.toFixed(1)}%</span>
+              <button className="btn small ghost" disabled=${!finderFresh}
+                title=${finderFresh ? null : "found on a different board — press Find again"}
+                onClick=${() => dealTo(finder.data.hand, selP)}>Deal P${selP + 1}</button>`}
+            ${finder.status === "failed" && html`<span style=${{ color: "var(--danger)", fontSize: 12 }}>${finder.error.message}</span>`}
           </div>
           <div className="toolrow">
             <label className="check">
@@ -1058,8 +970,13 @@ function App() {
               Board percentiles <span style=${{ color: "var(--text-dim)" }}>(first calc per board is slower)</span>
             </label>
           </div>
-          <div className="statusline">
-            Preflop rank table: ${status.ranks ? "loaded" : "missing — run plo5calc --gen-ranks"} · ${status.ncpu} threads<br />
+          <div className="statusline" data-engine=${status.status}>
+            ${status.status === "ready"
+              ? html`Preflop rank table: ${info.ranks ? "loaded" : "missing — run plo5calc --gen-ranks"} · ${info.ncpu} threads`
+              : status.status === "failed"
+                ? html`Engine status unavailable — ${status.error.message}
+                    <button className="btn small ghost" style=${{ marginLeft: 8 }} onClick=${loadStatus}>Retry</button>`
+                : "Connecting to the engine…"}<br />
             Percentiles: 0 = weakest, 100 = strongest, on the current board.<br />
             Range chains ("flop / turn" filters) keep only that slice of the
             previous street's survivors.<br />
@@ -1070,10 +987,10 @@ function App() {
       </div>
     </div>
 
-    ${htModal && result && html`<${HandTypesModal} result=${result}
-      playerLabels=${players.map(playerSpec)} cats=${cats} onClose=${() => setHtModal(false)} />`}
-    ${quiz && html`<${QuizModal} onClose=${() => setQuiz(false)} />`}
-    ${toast && html`<div className="toast">${toast}</div>`}
+    ${overlay === "handTypes" && result && html`<${HandTypesModal} result=${result}
+      outdated=${view.outdated} cats=${cats} onClose=${() => setOverlay(null)} />`}
+    ${overlay === "quiz" && html`<${QuizModal} onClose=${() => setOverlay(null)} />`}
+    ${toast && html`<div className="toast" role="status">${toast}</div>`}
   </div>`;
 }
 

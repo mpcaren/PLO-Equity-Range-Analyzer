@@ -37,6 +37,35 @@ enum {
     PLO5_ERR_RANGE   = -10  /* range impossible given dead cards     */
 };
 
+/* Stable identifier of a result code, e.g. "PLO5_ERR_RANKS" ("PLO5_OK"
+ * for 0, "PLO5_ERR_UNKNOWN" for anything else). Meant for logs and wire
+ * formats (the web API's "code" field) — display text stays with each
+ * front end. */
+const char *plo5_err_name(int rc);
+
+/* Which strength distribution do percentiles (ranges, hand -> pct,
+ * pct -> hand) refer to for a given board state? Every front end has to
+ * answer this the same way, so it lives here rather than being re-derived
+ * from board lengths at each call site.
+ *
+ *   single board   0 cards        -> PLO5_DIST_PREFLOP
+ *                  3/4/5 cards    -> PLO5_DIST_BOARD
+ *   double board   both empty     -> PLO5_DIST_PREFLOP
+ *                  both 3/4/5     -> PLO5_DIST_BOARDS2
+ *                  one set, one empty -> PLO5_DIST_NONE
+ *   any board with 1-2 (or > 5) cards -> PLO5_DIST_NONE
+ *
+ * In single-board mode nboard2 is ignored. PLO5_DIST_NONE means there is
+ * no well-defined distribution yet: finish the board(s) first. */
+typedef enum {
+    PLO5_DIST_NONE = 0,
+    PLO5_DIST_PREFLOP,   /* static table: plo5_ranks_load / _generate   */
+    PLO5_DIST_BOARD,     /* plo5_board_ranks_build(board)               */
+    PLO5_DIST_BOARDS2    /* plo5_board_ranks_build2(board1, board2)     */
+} plo5_dist;
+
+plo5_dist plo5_dist_for(int double_board, int nboard1, int nboard2);
+
 /* player specification for plo5_equity2 */
 enum { PLO5_P_FIXED = 0, PLO5_P_RANDOM = 1, PLO5_P_RANGE = 2 };
 

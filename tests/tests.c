@@ -539,9 +539,50 @@ static void test_spr_math(void)
           "spr: breakeven fold formula");
 }
 
+/* ---- distribution resolver + error names (plo5.h) ---- */
+static void test_dist_and_err_names(void)
+{
+    /* single board: nboard2 is ignored */
+    CHECK(plo5_dist_for(0, 0, 0) == PLO5_DIST_PREFLOP &&
+          plo5_dist_for(0, 0, 4) == PLO5_DIST_PREFLOP,
+          "dist: single board, no cards -> preflop table");
+    CHECK(plo5_dist_for(0, 3, 0) == PLO5_DIST_BOARD &&
+          plo5_dist_for(0, 4, 0) == PLO5_DIST_BOARD &&
+          plo5_dist_for(0, 5, 3) == PLO5_DIST_BOARD,
+          "dist: single board, flop/turn/river -> board table");
+    CHECK(plo5_dist_for(0, 1, 0) == PLO5_DIST_NONE &&
+          plo5_dist_for(0, 2, 0) == PLO5_DIST_NONE &&
+          plo5_dist_for(0, 6, 0) == PLO5_DIST_NONE &&
+          plo5_dist_for(0, -1, 0) == PLO5_DIST_NONE,
+          "dist: incomplete / impossible board -> none");
+    CHECK(plo5_dist_for(1, 0, 0) == PLO5_DIST_PREFLOP,
+          "dist: double board, both empty -> preflop table");
+    CHECK(plo5_dist_for(1, 3, 3) == PLO5_DIST_BOARDS2 &&
+          plo5_dist_for(1, 5, 4) == PLO5_DIST_BOARDS2,
+          "dist: double board, both set -> two-board table");
+    CHECK(plo5_dist_for(1, 3, 0) == PLO5_DIST_NONE &&
+          plo5_dist_for(1, 0, 5) == PLO5_DIST_NONE,
+          "dist: double board, exactly one set -> none");
+    CHECK(plo5_dist_for(1, 3, 2) == PLO5_DIST_NONE &&
+          plo5_dist_for(1, 1, 4) == PLO5_DIST_NONE,
+          "dist: double board, one incomplete -> none");
+
+    CHECK(!strcmp(plo5_err_name(PLO5_OK), "PLO5_OK") &&
+          !strcmp(plo5_err_name(PLO5_ERR_RANKS), "PLO5_ERR_RANKS") &&
+          !strcmp(plo5_err_name(PLO5_ERR_RANGE), "PLO5_ERR_RANGE") &&
+          !strcmp(plo5_err_name(-999), "PLO5_ERR_UNKNOWN"),
+          "err names: stable identifiers, unknown codes mapped");
+    int distinct = 1;
+    for (int a = PLO5_ERR_RANGE; a <= PLO5_OK; a++)
+        for (int b = a + 1; b <= PLO5_OK; b++)
+            if (!strcmp(plo5_err_name(a), plo5_err_name(b))) distinct = 0;
+    CHECK(distinct, "err names: every result code has its own name");
+}
+
 int main(void)
 {
     plo5_init();
+    test_dist_and_err_names();
     test_spr_math();
     test_eval5_order();
     test_eval5_classes();
