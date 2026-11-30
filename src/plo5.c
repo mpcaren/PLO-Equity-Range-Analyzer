@@ -8,9 +8,14 @@
  * paired hands by the prime product through a small open-addressing hash.
  * All tables (~100 KB) are generated at init — no baked-in data files.
  *
- * Omaha: each player pre-combines their C(5,2)=10 two-card sets once; each
- * runout pre-combines the C(5,3)=10 board triples once; a hand evaluation is
- * then two ANDs/ORs, one multiply and a table probe.
+ * Omaha: the best of the 100 (2 hole + 3 board) hands is not evaluated
+ * combination by combination. It is max(best non-flush, best flush), and the
+ * non-flush part depends only on ranks, so init tabulates, per board rank
+ * multiset, the best value for every hole rank pair (nf_tbl), and per
+ * board flush-suit rank mask, the best flush for every suited hole pair
+ * (fl_tbl). A hand then costs 10 lookups; a hand that stays fixed over
+ * many boards gets its own tables (ptab_t) and costs one. Values are
+ * ordinals 0..7461 so they fit in 16 bits.
  */
 #include "plo5.h"
 
@@ -25,6 +30,15 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define PREFETCH(p) __builtin_prefetch(p)
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#define PREFETCH(p) _mm_prefetch((const char *)(p), _MM_HINT_T0)
+#else
+#define PREFETCH(p) ((void)0)
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -65,6 +79,7 @@ static inline uint32_t hash_get(uint32_t key)
 }
 
 static uint32_t binom_t[53][6];
+static void omaha_init(void);
 
 void plo5_init(void)
 {
@@ -143,6 +158,7 @@ void plo5_init(void)
         hash_put(key, val);
     }
 
+    omaha_init();
     initialized = 1;
 }
 
@@ -161,10 +177,45 @@ uint32_t plo5_eval5(const int c[5])
 }
 
 /* ------------------------------------------------------------------ */
-/* Omaha combination machinery                                         */
+/* Omaha evaluation via rank-multiset tables                           */
+/*                                                                     */
+/* Hand values are handled as ordinals 0..7461 (index into the sorted  */
+/* list of distinct 5-card values), so they fit in 16 bits and compare */
+/* exactly like the raw values.                                        */
+/*                                                                     */
+/* The best Omaha hand is max(best non-flush, best flush). The non-    */
+/* flush part only depends on ranks: nf_tbl[board rank multiset][hole  */
+/* rank pair] holds the best of the 10 board triples for that pair, so */
+/* a hand costs 10 lookups instead of 100 evaluations. A flush needs a */
+/* suit with >= 3 board cards (at most one on a 5-card board):         */
+/* fl_tbl[board suited rank mask][hole suited rank pair] covers it.    */
+/* For a hand that stays fixed over many boards, ptab_t folds its 10   */
+/* pairs into a single lookup per board rank multiset / flush mask.    */
 /* ------------------------------------------------------------------ */
 
-typedef struct { uint32_t a, o, p; } combo_t;   /* AND, OR, prime product */
+#define NRS      6188     /* multisets of 5 ranks, colex-indexed     */
+#define NRP      91       /* unordered rank pairs, pocket pairs incl. */
+#define NSP      78       /* unordered pairs of distinct ranks        */
+#define NFM      2288     /* 13-bit masks with 3..5 bits set          */
+#define RSH_SIZE 16384
+#define RSH_MASK (RSH_SIZE - 1)
+
+/* all 7462 distinct 5-card hand values, sorted, for ordinal lookups */
+static uint32_t g_vals[7680];
+static int      g_nvals = 0;
+
+static uint16_t flush_ord[8192], uniq_ord[8192], hord[HASH_SIZE];
+static uint8_t  ord_cat[7680];          /* ordinal -> made-hand category */
+static uint8_t  rp_ix[13][13], sp_ix[13][13];
+static uint32_t rsh_key[RSH_SIZE];      /* rank-prime product -> multiset */
+static uint16_t rsh_val[RSH_SIZE];
+static uint8_t  rs_pair[NRS][10];       /* rank-pair index of each 2-subset */
+static uint16_t rs_colex[5][13];        /* sorted ranks r0<=..<=r4 -> sum of rs_colex[i][r_i] */
+static uint16_t nf_tbl[NRS * NRP];
+static uint16_t fm_idx[8192];           /* mask -> row of fl_tbl, or 0xFFFF */
+static uint16_t fl_tbl[NFM * NSP];
+static uint32_t c_prime[52], c_snib[52];
+static uint16_t c_rbit[52];
 
 static const uint8_t PAIR_IX[10][2] = {
     {0,1},{0,2},{0,3},{0,4},{1,2},{1,3},{1,4},{2,3},{2,4},{3,4}
@@ -174,40 +225,311 @@ static const uint8_t TRIP_IX[10][3] = {
     {0,3,4},{1,2,3},{1,2,4},{1,3,4},{2,3,4}
 };
 
-static void make_pairs(const uint32_t k[5], combo_t out[10])
+static int u32_cmp(const void *a, const void *b)
 {
-    for (int i = 0; i < 10; i++) {
-        uint32_t x = k[PAIR_IX[i][0]], y = k[PAIR_IX[i][1]];
-        out[i].a = x & y;
-        out[i].o = x | y;
-        out[i].p = (x & 0xFFu) * (y & 0xFFu);
-    }
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
 }
 
-static void make_trips(const uint32_t k[5], combo_t out[10])
+static uint16_t val_ord(uint32_t v)
 {
-    for (int i = 0; i < 10; i++) {
-        uint32_t x = k[TRIP_IX[i][0]], y = k[TRIP_IX[i][1]], z = k[TRIP_IX[i][2]];
-        out[i].a = x & y & z;
-        out[i].o = x | y | z;
-        out[i].p = (x & 0xFFu) * (y & 0xFFu) * (z & 0xFFu);
+    int lo = 0, hi = g_nvals - 1;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (g_vals[mid] < v) lo = mid + 1; else hi = mid;
     }
+    return (uint16_t)lo;
 }
 
-/* best of the 100 (2 from hand, 3 from board) five-card hands */
-static inline uint32_t best_val(const combo_t hp[10], const combo_t bt[10])
+static inline uint32_t hash_slot(uint32_t key)
 {
-    uint32_t best = 0;
-    for (int j = 0; j < 10; j++) {
-        uint32_t ba = bt[j].a, bo = bt[j].o, bp = bt[j].p;
-        for (int i = 0; i < 10; i++) {
-            uint32_t q = (hp[i].o | bo) >> 16, v;
-            if (hp[i].a & ba & 0xF000u)      v = flush_tbl[q];
-            else if ((v = uniq5_tbl[q]) == 0) v = hash_get(hp[i].p * bp);
-            if (v > best) best = v;
+    uint32_t i = (key * 0x9E3779B1u) >> 18;
+    while (hkeys[i] != key) i = (i + 1) & HASH_MASK;
+    return i;
+}
+
+static inline uint32_t rs_index(uint32_t prod)
+{
+    uint32_t i = (prod * 0x9E3779B1u) >> 18;
+    while (rsh_key[i] != prod) i = (i + 1) & RSH_MASK;
+    return rsh_val[i];
+}
+
+static int popc13(uint32_t m)
+{
+    int n = 0;
+    while (m) { m &= m - 1; n++; }
+    return n;
+}
+
+static void omaha_init(void)
+{
+    /* sorted distinct values -> ordinals */
+    int n = 0;
+    for (int i = 0; i < 8192; i++) {
+        if (uniq5_tbl[i]) g_vals[n++] = uniq5_tbl[i];
+        if (flush_tbl[i]) g_vals[n++] = flush_tbl[i];
+    }
+    for (int i = 0; i < HASH_SIZE; i++)
+        if (hkeys[i]) g_vals[n++] = hvals[i];
+    qsort(g_vals, (size_t)n, 4, u32_cmp);
+    int m = 0;
+    for (int i = 0; i < n; i++)
+        if (i == 0 || g_vals[i] != g_vals[i - 1]) g_vals[m++] = g_vals[i];
+    g_nvals = m;
+    for (int i = 0; i < g_nvals; i++) ord_cat[i] = (uint8_t)(g_vals[i] >> 24);
+    for (int i = 0; i < 8192; i++) {
+        flush_ord[i] = flush_tbl[i] ? val_ord(flush_tbl[i]) : 0;
+        uniq_ord[i]  = uniq5_tbl[i] ? val_ord(uniq5_tbl[i]) : 0;
+    }
+    for (int i = 0; i < HASH_SIZE; i++)
+        hord[i] = hkeys[i] ? val_ord(hvals[i]) : 0;
+
+    for (int c = 0; c < 52; c++) {
+        c_prime[c] = rank_prime[c >> 2];
+        c_snib[c]  = 1u << (4 * (c & 3));
+        c_rbit[c]  = (uint16_t)(1u << (c >> 2));
+    }
+
+    int k = 0, ks = 0;
+    for (int a = 0; a < 13; a++)
+        for (int b = a; b < 13; b++) {
+            rp_ix[a][b] = rp_ix[b][a] = (uint8_t)k++;
+            if (b > a) sp_ix[a][b] = sp_ix[b][a] = (uint8_t)ks++;
+            else       sp_ix[a][a] = 0xFF;
+        }
+
+    /* rank multisets, indexed by the colex rank of (r0, r1+1, .., r4+4)
+     * for sorted ranks; the 13 five-of-a-rank slots stay unused */
+    for (int i = 0; i < 5; i++)
+        for (int r = 0; r < 13; r++)
+            rs_colex[i][r] = (uint16_t)binom_t[r + i][i + 1];
+    static uint8_t rs_rank[NRS][5];
+    for (int a = 0; a < 13; a++)
+    for (int b = a; b < 13; b++)
+    for (int c = b; c < 13; c++)
+    for (int d = c; d < 13; d++)
+    for (int e = d; e < 13; e++) {
+        if (a == e) continue;                  /* five of a rank */
+        int r[5] = { a, b, c, d, e };
+        k = rs_colex[0][a] + rs_colex[1][b] + rs_colex[2][c] +
+            rs_colex[3][d] + rs_colex[4][e];
+        uint32_t prod = 1;
+        for (int i = 0; i < 5; i++) { rs_rank[k][i] = (uint8_t)r[i]; prod *= rank_prime[r[i]]; }
+        for (int i = 0; i < 10; i++)
+            rs_pair[k][i] = rp_ix[r[PAIR_IX[i][0]]][r[PAIR_IX[i][1]]];
+        uint32_t h = (prod * 0x9E3779B1u) >> 18;
+        while (rsh_key[h]) h = (h + 1) & RSH_MASK;
+        rsh_key[h] = prod;
+        rsh_val[h] = (uint16_t)k;
+    }
+
+    /* non-flush table: board multiset x hole rank pair. Every hand is a
+     * rank triple from the board plus the hole pair, so first tabulate
+     * tp_val[triple multiset][pair] (455 x 91), then each board entry is
+     * the best of its 10 triples. 0 marks five of a rank (impossible). */
+    {
+        static uint16_t tp_val[455][NRP];
+        static uint16_t tix[13][13][13];
+        int t = 0;
+        for (int x = 0; x < 13; x++)
+        for (int y = x; y < 13; y++)
+        for (int z = y; z < 13; z++, t++) {
+            tix[x][y][z] = (uint16_t)t;
+            for (int a = 0; a < 13; a++)
+                for (int b = a; b < 13; b++) {
+                    uint16_t v;
+                    if (a == b && x == a && z == a) v = 0;
+                    else {
+                        uint32_t tm = (1u << x) | (1u << y) | (1u << z);
+                        uint32_t pm = (1u << a) | (1u << b);
+                        if (a != b && popc13(tm) == 3 && !(tm & pm))
+                            v = uniq_ord[tm | pm];
+                        else
+                            v = hord[hash_slot(rank_prime[x] * rank_prime[y] *
+                                               rank_prime[z] * rank_prime[a] *
+                                               rank_prime[b])];
+                    }
+                    tp_val[t][rp_ix[a][b]] = v;
+                }
+        }
+        for (int bi = 0; bi < NRS; bi++) {
+            const uint8_t *br = rs_rank[bi];          /* ascending */
+            if (br[0] == br[4]) continue;             /* unused slot */
+            const uint16_t *tr[10];
+            for (int u = 0; u < 10; u++)
+                tr[u] = tp_val[tix[br[TRIP_IX[u][0]]][br[TRIP_IX[u][1]]][br[TRIP_IX[u][2]]]];
+            uint16_t *row = nf_tbl + (size_t)bi * NRP;
+            for (int q = 0; q < NRP; q++) {
+                uint16_t best = 0;
+                for (int u = 0; u < 10; u++) if (tr[u][q] > best) best = tr[u][q];
+                row[q] = best;
+            }
         }
     }
-    return best;
+
+    /* flush table: board suited mask (3..5 ranks) x hole suited pair */
+    int fi = 0;
+    for (int msk = 0; msk < 8192; msk++) {
+        int pc = popc13((uint32_t)msk);
+        if (pc < 3 || pc > 5) { fm_idx[msk] = 0xFFFF; continue; }
+        fm_idx[msk] = (uint16_t)fi;
+        int bits[5], nb = 0;
+        for (int r = 0; r < 13; r++) if (msk >> r & 1) bits[nb++] = r;
+        uint32_t trm[10];
+        int nt = 0;
+        for (int x = 0; x < nb; x++)
+            for (int y = x + 1; y < nb; y++)
+                for (int z = y + 1; z < nb; z++)
+                    trm[nt++] = (1u << bits[x]) | (1u << bits[y]) | (1u << bits[z]);
+        uint16_t *row = fl_tbl + (size_t)fi * NSP;
+        for (int a = 0; a < 13; a++)
+            for (int b = a + 1; b < 13; b++) {
+                uint32_t pm = (1u << a) | (1u << b);
+                uint16_t best = 0;
+                if (!(pm & (uint32_t)msk))
+                    for (int t = 0; t < nt; t++) {
+                        uint16_t v = flush_ord[trm[t] | pm];
+                        if (v > best) best = v;
+                    }
+                row[sp_ix[a][b]] = best;
+            }
+        fi++;
+    }
+}
+
+/* a 5-card holding, prepared for table evaluation */
+typedef struct {
+    uint8_t  pr[10];       /* rank-pair index of each 2-card subset */
+    uint16_t sm[4];        /* ranks held in each suit */
+} ohand_t;
+
+#define OHAND_MAKE(h, c) do {                                          \
+    int r0_ = (c)[0] >> 2, r1_ = (c)[1] >> 2, r2_ = (c)[2] >> 2,       \
+        r3_ = (c)[3] >> 2, r4_ = (c)[4] >> 2;                          \
+    (h)->pr[0] = rp_ix[r0_][r1_]; (h)->pr[1] = rp_ix[r0_][r2_];        \
+    (h)->pr[2] = rp_ix[r0_][r3_]; (h)->pr[3] = rp_ix[r0_][r4_];        \
+    (h)->pr[4] = rp_ix[r1_][r2_]; (h)->pr[5] = rp_ix[r1_][r3_];        \
+    (h)->pr[6] = rp_ix[r1_][r4_]; (h)->pr[7] = rp_ix[r2_][r3_];        \
+    (h)->pr[8] = rp_ix[r2_][r4_]; (h)->pr[9] = rp_ix[r3_][r4_];        \
+    (h)->sm[0] = (h)->sm[1] = (h)->sm[2] = (h)->sm[3] = 0;             \
+    (h)->sm[(c)[0] & 3] |= (uint16_t)(1u << r0_);                      \
+    (h)->sm[(c)[1] & 3] |= (uint16_t)(1u << r1_);                      \
+    (h)->sm[(c)[2] & 3] |= (uint16_t)(1u << r2_);                      \
+    (h)->sm[(c)[3] & 3] |= (uint16_t)(1u << r3_);                      \
+    (h)->sm[(c)[4] & 3] |= (uint16_t)(1u << r4_);                      \
+} while (0)
+
+static inline void ohand_make(const int c[5], ohand_t *h)     { OHAND_MAKE(h, c); }
+static inline void ohand_make8(const uint8_t c[5], ohand_t *h) { OHAND_MAKE(h, c); }
+
+/* best flush from a fl_tbl row for hole ranks m of the flush suit */
+static inline uint16_t flush_best(const uint16_t *fl, uint32_t m)
+{
+    uint16_t b = 0;
+    while (m & (m - 1)) {                   /* >= 2 bits left */
+        int hi = 0;
+        while (!(m >> hi & 1)) hi++;
+        m &= m - 1;                          /* drop lowest bit 'hi' */
+        for (uint32_t r = m; r; r &= r - 1) {
+            int lo = 0;
+            while (!(r >> lo & 1)) lo++;
+            uint16_t x = fl[sp_ix[hi][lo]];
+            if (x > b) b = x;
+        }
+    }
+    return b;
+}
+
+/* a complete 5-card board, prepared for table evaluation */
+typedef struct {
+    const uint16_t *nf;    /* nf_tbl row of the board's rank multiset */
+    const uint16_t *fl;    /* fl_tbl row, if fs >= 0 */
+    uint32_t bi, fi;       /* rank multiset index, flush mask row */
+    int      fs;           /* flush-capable suit, or -1 */
+} bview_t;
+
+static inline void bview_make(const int c[5], bview_t *v)
+{
+    uint32_t prod = c_prime[c[0]] * c_prime[c[1]] * c_prime[c[2]] *
+                    c_prime[c[3]] * c_prime[c[4]];
+    v->bi = rs_index(prod);
+    v->nf = nf_tbl + (size_t)v->bi * NRP;
+    uint32_t sn = c_snib[c[0]] + c_snib[c[1]] + c_snib[c[2]] +
+                  c_snib[c[3]] + c_snib[c[4]];
+    uint32_t f = (sn + 0x5555u) & 0x8888u;      /* nibble >= 3 */
+    if (!f) { v->fs = -1; v->fl = NULL; v->fi = 0; return; }
+    int s = f == 0x8u ? 0 : f == 0x80u ? 1 : f == 0x800u ? 2 : 3;
+    uint32_t msk = 0;
+    for (int i = 0; i < 5; i++)
+        if ((c[i] & 3) == s) msk |= c_rbit[c[i]];
+    v->fs = s;
+    v->fi = fm_idx[msk];
+    v->fl = fl_tbl + (size_t)v->fi * NSP;
+}
+
+static inline uint16_t ohand_eval(const ohand_t *h, const bview_t *v)
+{
+    const uint16_t *r = v->nf;
+    uint16_t b = r[h->pr[0]], x;
+    x = r[h->pr[1]]; if (x > b) b = x;
+    x = r[h->pr[2]]; if (x > b) b = x;
+    x = r[h->pr[3]]; if (x > b) b = x;
+    x = r[h->pr[4]]; if (x > b) b = x;
+    x = r[h->pr[5]]; if (x > b) b = x;
+    x = r[h->pr[6]]; if (x > b) b = x;
+    x = r[h->pr[7]]; if (x > b) b = x;
+    x = r[h->pr[8]]; if (x > b) b = x;
+    x = r[h->pr[9]]; if (x > b) b = x;
+    if (v->fs >= 0) {
+        uint32_t m = h->sm[v->fs];
+        if (m & (m - 1)) {
+            x = flush_best(v->fl, m);
+            if (x > b) b = x;
+        }
+    }
+    return b;
+}
+
+/* per-hand tables for a hand evaluated against many boards */
+typedef struct {
+    uint16_t nf[NRS];
+    uint16_t fl[4][NFM];
+} ptab_t;
+
+static void ptab_make(const ohand_t *h, ptab_t *t)
+{
+    for (int bi = 0; bi < NRS; bi++) {
+        const uint16_t *r = nf_tbl + (size_t)bi * NRP;
+        uint16_t b = 0;
+        for (int i = 0; i < 10; i++) if (r[h->pr[i]] > b) b = r[h->pr[i]];
+        t->nf[bi] = b;
+    }
+    for (int s = 0; s < 4; s++) {
+        uint32_t m = h->sm[s];
+        if (!(m & (m - 1))) { memset(t->fl[s], 0, sizeof t->fl[s]); continue; }
+        uint8_t sp[10];
+        int ns = 0;
+        for (int hi = 0; hi < 13; hi++)
+            for (int lo = 0; lo < hi; lo++)
+                if ((m >> hi & 1) && (m >> lo & 1)) sp[ns++] = sp_ix[hi][lo];
+        for (int fi = 0; fi < NFM; fi++) {
+            const uint16_t *r = fl_tbl + (size_t)fi * NSP;
+            uint16_t b = 0;
+            for (int j = 0; j < ns; j++) if (r[sp[j]] > b) b = r[sp[j]];
+            t->fl[s][fi] = b;
+        }
+    }
+}
+
+static inline uint16_t ptab_eval(const ptab_t *t, const bview_t *v)
+{
+    uint16_t b = t->nf[v->bi];
+    if (v->fs >= 0) {
+        uint16_t x = t->fl[v->fs][v->fi];
+        if (x > b) b = x;
+    }
+    return b;
 }
 
 /* ------------------------------------------------------------------ */
@@ -342,17 +664,16 @@ static long atomic_inc(volatile long *p) { return InterlockedIncrement(p); }
 static long atomic_inc(volatile long *p) { return __sync_add_and_fetch(p, 1); }
 #endif
 
-/* heads-up equity of hand vs one random hand, random board */
-static double gen_eq_vs_random(const uint8_t hand[5], uint32_t trials, rng_t *rng)
+/* heads-up equity of hand vs one random hand, random board; pt (optional)
+ * is scratch for the hand's own tables, worth building for long runs */
+static double gen_eq_vs_random(const uint8_t hand[5], uint32_t trials, rng_t *rng,
+                               ptab_t *pt)
 {
-    uint32_t hk[5];
-    combo_t hp[10], op[10], bt[10];
+    ohand_t hh, oh;
     uint64_t used = 0;
-    for (int i = 0; i < 5; i++) {
-        hk[i] = card_key[hand[i]];
-        used |= 1ull << hand[i];
-    }
-    make_pairs(hk, hp);
+    for (int i = 0; i < 5; i++) used |= 1ull << hand[i];
+    ohand_make8(hand, &hh);
+    if (pt && trials >= 20000) ptab_make(&hh, pt); else pt = NULL;
     int deck[47], nd = 0;
     for (int c = 0; c < 52; c++)
         if (!(used >> c & 1)) deck[nd++] = c;
@@ -363,11 +684,11 @@ static double gen_eq_vs_random(const uint8_t hand[5], uint32_t trials, rng_t *rn
             int j = i + (int)rng_below(rng, (uint32_t)(47 - i));
             int tmp = deck[i]; deck[i] = deck[j]; deck[j] = tmp;
         }
-        uint32_t ok[5], bk[5];
-        for (int i = 0; i < 5; i++) { ok[i] = card_key[deck[i]]; bk[i] = card_key[deck[5 + i]]; }
-        make_pairs(ok, op);
-        make_trips(bk, bt);
-        uint32_t a = best_val(hp, bt), b = best_val(op, bt);
+        bview_t bv;
+        ohand_make(deck, &oh);
+        bview_make(deck + 5, &bv);
+        uint16_t a = pt ? ptab_eval(pt, &bv) : ohand_eval(&hh, &bv);
+        uint16_t b = ohand_eval(&oh, &bv);
         sum += a > b ? 1.0 : (a == b ? 0.5 : 0.0);
     }
     return sum / (double)trials;
@@ -391,10 +712,12 @@ static void *gen_thread(void *vp)
     genw_t *w = (genw_t *)vp;
     rng_t rng;
     rng_seed(&rng, w->seed);
+    ptab_t *pt = malloc(sizeof *pt);           /* NULL: just slower */
     for (int i = w->i0; i < w->i1; i++) {
-        w->eq[i] = gen_eq_vs_random(w->rep[i], w->trials, &rng);
+        w->eq[i] = gen_eq_vs_random(w->rep[i], w->trials, &rng, pt);
         atomic_inc(w->done);
     }
+    free(pt);
 #ifdef _WIN32
     return 0;
 #else
@@ -590,44 +913,6 @@ oom:
 static int take_card(int c, uint64_t *used);
 static uint64_t choose64(int n, int k);
 
-/* all 7462 distinct 5-card hand values, sorted, for ordinal lookups */
-static uint32_t g_vals[7680];
-static int      g_nvals = 0;
-
-static int u32_cmp(const void *a, const void *b)
-{
-    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
-    return x < y ? -1 : x > y ? 1 : 0;
-}
-
-static void build_vals(void)
-{
-    if (g_nvals) return;
-    int n = 0;
-    for (int i = 0; i < 8192; i++) {
-        if (uniq5_tbl[i]) g_vals[n++] = uniq5_tbl[i];
-        if (flush_tbl[i]) g_vals[n++] = flush_tbl[i];
-    }
-    for (int i = 0; i < HASH_SIZE; i++)
-        if (hkeys[i]) g_vals[n++] = hvals[i];
-    qsort(g_vals, (size_t)n, 4, u32_cmp);
-    /* dedup (values are distinct by construction, but be safe) */
-    int m = 0;
-    for (int i = 0; i < n; i++)
-        if (i == 0 || g_vals[i] != g_vals[i - 1]) g_vals[m++] = g_vals[i];
-    g_nvals = m;
-}
-
-static inline uint16_t val_ord(uint32_t v)
-{
-    int lo = 0, hi = g_nvals - 1;
-    while (lo < hi) {
-        int mid = (lo + hi) >> 1;
-        if (g_vals[mid] < v) lo = mid + 1; else hi = mid;
-    }
-    return (uint16_t)lo;
-}
-
 /* generic parallel-for over [0, n) */
 typedef struct { void (*fn)(int, int, void *); void *ctx; int i0, i1; } pfj_t;
 
@@ -724,56 +1009,498 @@ static void bphase_alive(int i0, int i1, void *vp)
     }
 }
 
+/* Board-conditional ranking engine.
+ *
+ * Holdings are grouped by rank multiset (counting sort, stable), so that
+ * on any runout every holding of a group shares the same non-flush value
+ * v0; per holding only card conflicts with the runout and flushes remain.
+ * Runouts are processed in blocks of up to BT_RB, in two passes:
+ *   A: histogram of hand ordinals per runout. A group adds its plain
+ *      holdings (no conflict, no flush improvement) to v0 in one go.
+ *   B: each holding adds its percentile on each runout of the block to
+ *      its running sum, in runout order — so the float sums are exactly
+ *      those of a straight runout-by-runout loop, whatever the threading.
+ * Flush runouts only need per-holding work for the holdings with two or
+ * more cards of the flush suit, listed per group and suit. */
+#define BT_RB   64
+#define BT_GMAX 1024            /* max holdings per rank multiset (4^5) */
+#define BT_DEAD 0x80000000u     /* high mask word: filtered by an ancestor */
+
 typedef struct {
-    const uint8_t (*hold)[5];
-    uint32_t nh;
-    combo_t  bt10[10];
-    uint64_t excl;              /* runout cards */
-    const uint8_t *alive;       /* NULL = all alive, else [nh] from ancestor filter */
-    uint16_t *ord;
+    const uint8_t (*shold)[5];  /* holdings, grouped */
+    const uint8_t *alive;       /* NULL, or [nh] in grouped order */
+    const uint32_t *gstart;     /* [ngroups+1] */
+    const uint16_t *gkey;       /* [ngroups] rank multiset of each group */
+    const uint32_t *slice_g;    /* [nslices+1] group range per slice */
     float    *sum;
     uint16_t *cnt;
-    uint32_t *below, *hist;
-    double    scale;            /* 100 / valid_total */
-} bctx_t;
+    int       nslices;
+    uint32_t *hist;             /* [nslices][BT_RB][g_nvals] */
+    int       nr;               /* runouts in this block */
+    const uint16_t *nfh[BT_RB];
+    const uint16_t *flh[BT_RB];
+    int       fs[BT_RB];
+    uint32_t  exlo[BT_RB], exhi[BT_RB];   /* runout cards (| BT_DEAD) */
+    const float *pt[BT_RB];     /* pass B: percentile per ordinal */
+    /* runout table construction */
+    const int *board; int nboard;
+    const int *runA, *runB; int r0;
+} btpass_t;
 
-static void bphase_vals(int i0, int i1, void *vp)
+/* one group's holdings, unpacked for the passes */
+typedef struct {
+    uint32_t n;
+    uint32_t mlo[BT_GMAX], mhi[BT_GMAX];  /* card mask (| BT_DEAD in mhi) */
+    uint16_t sm[4][BT_GMAX];              /* suited rank masks */
+    uint16_t sub[4][BT_GMAX];             /* holdings with >= 2 of a suit */
+    uint32_t nsub[4];
+    float    tmp[BT_GMAX];
+} btgrp_t;
+
+static void bt_unpack(const btpass_t *c, uint32_t g0, uint32_t n, btgrp_t *G)
 {
-    bctx_t *c = (bctx_t *)vp;
-    for (int h = i0; h < i1; h++) {
-        if (c->alive && !c->alive[h]) { c->ord[h] = 0xFFFF; continue; }
-        const uint8_t *cd = c->hold[h];
-        uint64_t m = (1ull << cd[0]) | (1ull << cd[1]) | (1ull << cd[2]) |
-                     (1ull << cd[3]) | (1ull << cd[4]);
-        if (m & c->excl) { c->ord[h] = 0xFFFF; continue; }
-        uint32_t hk[5];
-        combo_t hp[10];
-        for (int i = 0; i < 5; i++) hk[i] = card_key[cd[i]];
-        make_pairs(hk, hp);
-        c->ord[h] = val_ord(best_val(hp, c->bt10));
+    G->n = n;
+    G->nsub[0] = G->nsub[1] = G->nsub[2] = G->nsub[3] = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *cd = c->shold[g0 + i];
+        uint64_t mm = 0;
+        uint16_t s4[4] = { 0, 0, 0, 0 };
+        for (int k = 0; k < 5; k++) {
+            mm |= 1ull << cd[k];
+            s4[cd[k] & 3] |= c_rbit[cd[k]];
+        }
+        G->mlo[i] = (uint32_t)mm;
+        G->mhi[i] = (uint32_t)(mm >> 32) |
+                    ((c->alive && !c->alive[g0 + i]) ? BT_DEAD : 0u);
+        for (int s = 0; s < 4; s++) {
+            G->sm[s][i] = s4[s];
+            if (s4[s] & (s4[s] - 1)) G->sub[s][G->nsub[s]++] = (uint16_t)i;
+        }
     }
 }
 
-static void bphase_acc(int i0, int i1, void *vp)
+static void bphase_hist(int s0, int s1, void *vp)
 {
-    bctx_t *c = (bctx_t *)vp;
+    btpass_t *c = (btpass_t *)vp;
+    const int nv = g_nvals, nr = c->nr;
+    btgrp_t grp, *G = &grp;                 /* ~28 KB of stack */
+    for (int s = s0; s < s1; s++) {
+        uint32_t *hist = c->hist + (size_t)s * BT_RB * (size_t)nv;
+        memset(hist, 0, (size_t)nr * (size_t)nv * 4);
+        for (uint32_t g = c->slice_g[s]; g < c->slice_g[s + 1]; g++) {
+            uint32_t g0 = c->gstart[g], n = c->gstart[g + 1] - g0;
+            bt_unpack(c, g0, n, G);
+            uint32_t key = c->gkey[g];
+            for (int j = 0; j < nr; j++) {
+                uint16_t v0 = c->nfh[j][key];
+                uint32_t xl = c->exlo[j], xh = c->exhi[j];
+                uint32_t *hj = hist + (size_t)j * (size_t)nv;
+                uint32_t nconf = 0;
+                for (uint32_t i = 0; i < n; i++)
+                    nconf += ((G->mlo[i] & xl) | (G->mhi[i] & xh)) != 0;
+                uint32_t plain = n - nconf;
+                int fs = c->fs[j];
+                if (fs >= 0) {
+                    const uint16_t *flh = c->flh[j], *sf = G->sm[fs];
+                    for (uint32_t t = 0; t < G->nsub[fs]; t++) {
+                        uint32_t i = G->sub[fs][t];
+                        if ((G->mlo[i] & xl) | (G->mhi[i] & xh)) continue;
+                        uint16_t f = flh[sf[i]];
+                        if (f > v0) { hj[f]++; plain--; }
+                    }
+                }
+                hj[v0] += plain;
+            }
+        }
+    }
+}
+
+static void bphase_acc(int s0, int s1, void *vp)
+{
+    btpass_t *c = (btpass_t *)vp;
+    const int nr = c->nr;
+    btgrp_t grp, *G = &grp;                 /* ~28 KB of stack */
+    for (int s = s0; s < s1; s++) {
+        for (uint32_t g = c->slice_g[s]; g < c->slice_g[s + 1]; g++) {
+            uint32_t g0 = c->gstart[g], n = c->gstart[g + 1] - g0;
+            bt_unpack(c, g0, n, G);
+            uint32_t key = c->gkey[g];
+            float *sum = c->sum + g0;
+            uint16_t *cnt = c->cnt + g0;
+            for (int j = 0; j < nr; j++) {
+                uint16_t v0 = c->nfh[j][key];
+                uint32_t xl = c->exlo[j], xh = c->exhi[j];
+                const float *pt = c->pt[j];
+                float p0 = pt[v0];
+                int fs = c->fs[j];
+                if (fs < 0) {
+                    for (uint32_t i = 0; i < n; i++) {
+                        int conf = ((G->mlo[i] & xl) | (G->mhi[i] & xh)) != 0;
+                        sum[i] += conf ? 0.0f : p0;   /* +0.0f: sum unchanged */
+                        cnt[i] = (uint16_t)(cnt[i] + !conf);
+                    }
+                } else {
+                    float *tmp = G->tmp;
+                    for (uint32_t i = 0; i < n; i++) {
+                        int conf = ((G->mlo[i] & xl) | (G->mhi[i] & xh)) != 0;
+                        tmp[i] = conf ? 0.0f : p0;
+                        cnt[i] = (uint16_t)(cnt[i] + !conf);
+                    }
+                    const uint16_t *flh = c->flh[j], *sf = G->sm[fs];
+                    for (uint32_t t = 0; t < G->nsub[fs]; t++) {
+                        uint32_t i = G->sub[fs][t];
+                        if ((G->mlo[i] & xl) | (G->mhi[i] & xh)) continue;
+                        uint16_t f = flh[sf[i]];
+                        if (f > v0) tmp[i] = pt[f];
+                    }
+                    for (uint32_t i = 0; i < n; i++) sum[i] += tmp[i];
+                }
+            }
+        }
+    }
+}
+
+typedef struct {
+    const uint8_t (*hold)[5];
+    uint16_t *hrk;
+} rkctx_t;
+
+static void bphase_rk(int i0, int i1, void *vp)
+{
+    rkctx_t *c = (rkctx_t *)vp;
     for (int h = i0; h < i1; h++) {
-        uint16_t o = c->ord[h];
-        if (o == 0xFFFF) continue;
-        double pct = ((double)c->below[o] + 0.5 * (double)c->hist[o]) * c->scale;
-        c->sum[h] += (float)pct;
-        c->cnt[h]++;
+        const uint8_t *cd = c->hold[h];
+        c->hrk[h] = (uint16_t)rs_index(c_prime[cd[0]] * c_prime[cd[1]] *
+                                       c_prime[cd[2]] * c_prime[cd[3]] *
+                                       c_prime[cd[4]]);
+    }
+}
+
+/* per-runout lookup tables: holding rank multiset -> best non-flush
+ * ordinal, and (flush boards) suited hole-rank mask -> best flush ordinal */
+static void runout_tables(const int bc[5], uint16_t *nfh, uint16_t *flh, int *fs)
+{
+    bview_t bv;
+    bview_make(bc, &bv);
+    const uint16_t *r = bv.nf;
+    for (int k = 0; k < NRS; k++) {
+        const uint8_t *pr = rs_pair[k];
+        uint16_t b = 0;
+        for (int i = 0; i < 10; i++) if (r[pr[i]] > b) b = r[pr[i]];
+        nfh[k] = b;
+    }
+    *fs = bv.fs;
+    if (bv.fs < 0) return;
+    /* holdings have at most 5 cards of a suit; build up by highest bit */
+    flh[0] = 0;
+    for (uint32_t m = 1; m < 8192; m++) {
+        int hi = 12;
+        while (!(m >> hi & 1)) hi--;
+        uint32_t rest = m & ~(1u << hi);
+        uint16_t b = flh[rest];
+        if (popc13(m) <= 5)
+            for (int lo = 0; lo < hi; lo++)
+                if (rest >> lo & 1) {
+                    uint16_t x = bv.fl[sp_ix[hi][lo]];
+                    if (x > b) b = x;
+                }
+        flh[m] = b;
+    }
+}
+
+static void bphase_tables(int j0, int j1, void *vp)
+{
+    btpass_t *c = (btpass_t *)vp;
+    for (int j = j0; j < j1; j++) {
+        int r = c->r0 + j, bc[5], nb2 = c->nboard;
+        uint64_t ex = 0;
+        for (int i = 0; i < c->nboard; i++) bc[i] = c->board[i];
+        if (c->runA[r] >= 0) { bc[nb2++] = c->runA[r]; ex |= 1ull << c->runA[r]; }
+        if (c->runB[r] >= 0) { bc[nb2++] = c->runB[r]; ex |= 1ull << c->runB[r]; }
+        c->exlo[j] = (uint32_t)ex;
+        c->exhi[j] = (uint32_t)(ex >> 32) | BT_DEAD;
+        runout_tables(bc, (uint16_t *)c->nfh[j], (uint16_t *)c->flh[j], &c->fs[j]);
     }
 }
 
 typedef struct { float sc; uint32_t h; } bscore_t;
 
-static int bscore_cmp(const void *a, const void *b)
+/* sort by (sc, h) ascending; input must already be in ascending h order.
+ * Scores are non-negative floats, whose bit patterns order like the
+ * values, so a stable LSD radix sort on them gives exactly that order
+ * (negative scores, used to mark unscored holdings, sort after all of
+ * them). Threads count and scatter their own contiguous chunk. */
+typedef struct {
+    const bscore_t *src;
+    bscore_t *dst;
+    uint32_t n;
+    int      nt, shift;
+    uint32_t *cnt;              /* [nt][2048] */
+} rsort_t;
+
+static void rsort_count(int t0, int t1, void *vp)
 {
-    const bscore_t *x = a, *y = b;
-    if (x->sc < y->sc) return -1;
-    if (x->sc > y->sc) return 1;
-    return x->h < y->h ? -1 : x->h > y->h ? 1 : 0;
+    rsort_t *c = (rsort_t *)vp;
+    for (int t = t0; t < t1; t++) {
+        uint32_t *cn = c->cnt + (size_t)t * 2048;
+        memset(cn, 0, 2048 * sizeof *cn);
+        uint32_t i0 = (uint32_t)((uint64_t)c->n * (uint64_t)t / (uint64_t)c->nt);
+        uint32_t i1 = (uint32_t)((uint64_t)c->n * (uint64_t)(t + 1) / (uint64_t)c->nt);
+        for (uint32_t i = i0; i < i1; i++) {
+            uint32_t k;
+            memcpy(&k, &c->src[i].sc, 4);
+            cn[k >> c->shift & 2047]++;
+        }
+    }
+}
+
+static void rsort_scatter(int t0, int t1, void *vp)
+{
+    rsort_t *c = (rsort_t *)vp;
+    for (int t = t0; t < t1; t++) {
+        uint32_t *off = c->cnt + (size_t)t * 2048;
+        uint32_t i0 = (uint32_t)((uint64_t)c->n * (uint64_t)t / (uint64_t)c->nt);
+        uint32_t i1 = (uint32_t)((uint64_t)c->n * (uint64_t)(t + 1) / (uint64_t)c->nt);
+        for (uint32_t i = i0; i < i1; i++) {
+            uint32_t k;
+            memcpy(&k, &c->src[i].sc, 4);
+            c->dst[off[k >> c->shift & 2047]++] = c->src[i];
+        }
+    }
+}
+
+static int bscore_sort(bscore_t *a, uint32_t n, int nt)
+{
+    if (n < 2) return PLO5_OK;
+    if (nt < 1) nt = 1;
+    if (nt > 64) nt = 64;
+    if ((uint32_t)nt > n / 65536u + 1) nt = (int)(n / 65536u + 1);
+    bscore_t *tmp = malloc((size_t)n * sizeof *tmp);
+    uint32_t *cnt = malloc((size_t)nt * 2048 * sizeof *cnt);
+    if (!tmp || !cnt) { free(tmp); free(cnt); return PLO5_ERR_ARG; }
+    rsort_t c;
+    c.n = n; c.nt = nt; c.cnt = cnt;
+    bscore_t *src = a, *dst = tmp;
+    for (int p = 0; p < 3; p++) {
+        c.src = src; c.dst = dst; c.shift = 11 * p;
+        parallel_for(nt, nt, rsort_count, &c);
+        uint32_t sum = 0;                 /* bucket-major, then thread */
+        for (int d = 0; d < 2048; d++)
+            for (int t = 0; t < nt; t++) {
+                uint32_t x = cnt[(size_t)t * 2048 + d];
+                cnt[(size_t)t * 2048 + d] = sum;
+                sum += x;
+            }
+        parallel_for(nt, nt, rsort_scatter, &c);
+        bscore_t *t = src; src = dst; dst = t;
+    }
+    if (src != a) memcpy(a, src, (size_t)n * sizeof *a);
+    free(tmp); free(cnt);
+    return PLO5_OK;
+}
+
+/* parallel stable grouping: holdings by rank multiset */
+typedef struct {
+    const uint8_t (*hold)[5];
+    const uint16_t *hrk;
+    uint8_t (*shold)[5];
+    uint32_t *sorig;
+    uint32_t n;
+    int      nt;
+    uint32_t *cnt;              /* [nt][NRS] */
+} gsort_t;
+
+static void gsort_count(int t0, int t1, void *vp)
+{
+    gsort_t *c = (gsort_t *)vp;
+    for (int t = t0; t < t1; t++) {
+        uint32_t *cn = c->cnt + (size_t)t * NRS;
+        memset(cn, 0, NRS * sizeof *cn);
+        uint32_t i0 = (uint32_t)((uint64_t)c->n * (uint64_t)t / (uint64_t)c->nt);
+        uint32_t i1 = (uint32_t)((uint64_t)c->n * (uint64_t)(t + 1) / (uint64_t)c->nt);
+        for (uint32_t i = i0; i < i1; i++) cn[c->hrk[i]]++;
+    }
+}
+
+static void gsort_scatter(int t0, int t1, void *vp)
+{
+    gsort_t *c = (gsort_t *)vp;
+    for (int t = t0; t < t1; t++) {
+        uint32_t *off = c->cnt + (size_t)t * NRS;
+        uint32_t i0 = (uint32_t)((uint64_t)c->n * (uint64_t)t / (uint64_t)c->nt);
+        uint32_t i1 = (uint32_t)((uint64_t)c->n * (uint64_t)(t + 1) / (uint64_t)c->nt);
+        for (uint32_t i = i0; i < i1; i++) {
+            uint32_t p = off[c->hrk[i]]++;
+            memcpy(c->shold[p], c->hold[i], 5);
+            c->sorig[p] = i;
+        }
+    }
+}
+
+/* scores back to enumeration order; unscored holdings get -1 */
+typedef struct {
+    const float *sum;
+    const uint16_t *cnt;
+    const uint32_t *sorig;
+    bscore_t *bs;
+} scctx_t;
+
+static void bphase_scores(int i0, int i1, void *vp)
+{
+    scctx_t *c = (scctx_t *)vp;
+    for (int p = i0; p < i1; p++) {
+        uint32_t h = c->sorig[p];
+        c->bs[h].sc = c->cnt[p] ? c->sum[p] / (float)c->cnt[p] : -1.0f;
+        c->bs[h].h = h;
+    }
+}
+
+/* final tables: cards in rank order and colex -> rank */
+typedef struct {
+    const bscore_t *bs;
+    const uint8_t (*hold)[5];
+    uint8_t (*btc)[5];
+    uint32_t *btx;
+} outctx_t;
+
+static void bphase_clear(int i0, int i1, void *vp)
+{
+    outctx_t *c = (outctx_t *)vp;
+    memset(c->btx + i0, 0xFF, (size_t)(i1 - i0) * 4);
+}
+
+static void bphase_out(int i0, int i1, void *vp)
+{
+    outctx_t *c = (outctx_t *)vp;
+    for (int pos = i0; pos < i1; pos++) {
+        const uint8_t *cd = c->hold[c->bs[pos].h];
+        int c5[5];
+        for (int i = 0; i < 5; i++) {
+            c->btc[pos][i] = cd[i];
+            c5[i] = cd[i];
+        }
+        c->btx[colex5(c5)] = (uint32_t)pos;   /* holdings are stored ascending */
+    }
+}
+
+/* river: no runouts, so a holding's score is the percentile of its made
+ * hand, which strictly increases with the hand ordinal. Ordering by
+ * (score, enumeration index) is then a stable counting sort by ordinal. */
+typedef struct {
+    const uint8_t (*hold)[5];
+    const uint8_t *alive;       /* NULL, or [nh] in enumeration order */
+    const uint16_t *nfh, *flh;  /* runout tables for the river board */
+    int       fs;
+    uint16_t *ord;              /* [nh], g_nvals = excluded */
+    uint32_t  n;
+    int       nt;
+    uint32_t *cnt;              /* [nt][g_nvals + 1] */
+} rvctx_t;
+
+static void river_eval(int t0, int t1, void *vp)
+{
+    rvctx_t *c = (rvctx_t *)vp;
+    const uint32_t nb = (uint32_t)g_nvals + 1;
+    for (int t = t0; t < t1; t++) {
+        uint32_t *cn = c->cnt + (size_t)t * nb;
+        memset(cn, 0, nb * sizeof *cn);
+        uint32_t i0 = (uint32_t)((uint64_t)c->n * (uint64_t)t / (uint64_t)c->nt);
+        uint32_t i1 = (uint32_t)((uint64_t)c->n * (uint64_t)(t + 1) / (uint64_t)c->nt);
+        for (uint32_t h = i0; h < i1; h++) {
+            uint16_t v;
+            if (c->alive && !c->alive[h]) v = (uint16_t)g_nvals;
+            else {
+                const uint8_t *cd = c->hold[h];
+                v = c->nfh[rs_index(c_prime[cd[0]] * c_prime[cd[1]] *
+                                    c_prime[cd[2]] * c_prime[cd[3]] *
+                                    c_prime[cd[4]])];
+                if (c->fs >= 0) {
+                    uint32_t m = 0;
+                    for (int k = 0; k < 5; k++)
+                        if ((cd[k] & 3) == c->fs) m |= c_rbit[cd[k]];
+                    if (c->flh[m] > v) v = c->flh[m];
+                }
+            }
+            c->ord[h] = v;
+            cn[v]++;
+        }
+    }
+}
+
+typedef struct {
+    rvctx_t *rv;
+    uint8_t (*btc)[5];
+    uint32_t *btx;
+} rvout_t;
+
+static void river_scatter(int t0, int t1, void *vp)
+{
+    rvout_t *o = (rvout_t *)vp;
+    rvctx_t *c = o->rv;
+    const uint32_t nb = (uint32_t)g_nvals + 1;
+    for (int t = t0; t < t1; t++) {
+        uint32_t *off = c->cnt + (size_t)t * nb;
+        uint32_t i0 = (uint32_t)((uint64_t)c->n * (uint64_t)t / (uint64_t)c->nt);
+        uint32_t i1 = (uint32_t)((uint64_t)c->n * (uint64_t)(t + 1) / (uint64_t)c->nt);
+        for (uint32_t h = i0; h < i1; h++) {
+            uint16_t v = c->ord[h];
+            if (v == (uint16_t)g_nvals) continue;
+            uint32_t pos = off[v]++;
+            const uint8_t *cd = c->hold[h];
+            int c5[5] = { cd[0], cd[1], cd[2], cd[3], cd[4] };
+            memcpy(o->btc[pos], cd, 5);
+            o->btx[colex5(c5)] = pos;
+        }
+    }
+}
+
+static int bt_build_river(const int *board, uint8_t (*hold)[5], uint32_t nh,
+                          const uint8_t *alive, int nt,
+                          uint8_t (**out_cards)[5], uint32_t **out_colex,
+                          uint32_t *out_n)
+{
+    const uint32_t nb = (uint32_t)g_nvals + 1;
+    uint16_t *nfh = malloc((size_t)NRS * 2);
+    uint16_t *flh = malloc(8192 * 2);
+    uint16_t *ord = malloc((size_t)nh * 2);
+    uint32_t *cnt = malloc((size_t)nt * nb * 4);
+    uint8_t (*btc)[5] = NULL;
+    uint32_t *btx = NULL;
+    int rc = PLO5_ERR_ARG;
+    if (!nfh || !flh || !ord || !cnt) goto done;
+
+    rvctx_t c;
+    c.hold = (const uint8_t (*)[5])hold;
+    c.alive = alive;
+    runout_tables(board, nfh, flh, &c.fs);
+    c.nfh = nfh; c.flh = flh;
+    c.ord = ord; c.n = nh; c.nt = nt; c.cnt = cnt;
+    parallel_for(nt, nt, river_eval, &c);
+
+    uint32_t sum = 0;                       /* ordinal-major, then thread */
+    for (uint32_t v = 0; v < (uint32_t)g_nvals; v++)
+        for (int t = 0; t < nt; t++) {
+            uint32_t x = cnt[(size_t)t * nb + v];
+            cnt[(size_t)t * nb + v] = sum;
+            sum += x;
+        }
+    if (!sum) { rc = PLO5_ERR_RANGE; goto done; }
+    btc = malloc((size_t)sum * 5);
+    btx = malloc((size_t)NCOMBO * 4);
+    if (!btc || !btx) { free(btc); free(btx); btc = NULL; btx = NULL; goto done; }
+    {
+        outctx_t oc = { NULL, NULL, btc, btx };
+        parallel_for((int)NCOMBO, nt, bphase_clear, &oc);
+        rvout_t o = { &c, btc, btx };
+        parallel_for(nt, nt, river_scatter, &o);
+    }
+    *out_cards = btc;
+    *out_colex = btx;
+    *out_n = sum;
+    rc = PLO5_OK;
+done:
+    free(nfh); free(flh); free(ord); free(cnt);
+    return rc;
 }
 
 /* core builder: ranks holdings for one board, writes fresh arrays to the
@@ -793,26 +1520,61 @@ static int bt_build_core(const int *board, int nboard, int flop_runouts,
         int rc = take_card(board[i], &used);
         if (rc != PLO5_OK) return rc;
     }
-    build_vals();
     if (flop_runouts <= 0) flop_runouts = 100;
+    int nt = nthreads < 1 ? 1 : (nthreads > 64 ? 64 : nthreads);
 
     int deck[52], nd = 0;
     for (int c = 0; c < 52; c++)
         if (!(used >> c & 1)) deck[nd++] = c;
 
-    uint32_t nh = (uint32_t)choose64(nd, 5);
-    uint8_t (*hold)[5] = malloc((size_t)nh * 5);
-    float    *sum  = calloc(nh, 4);
-    uint16_t *cnt  = calloc(nh, 2);
-    uint16_t *ord  = malloc((size_t)nh * 2);
-    uint32_t *hist = malloc((size_t)g_nvals * 4);
-    uint32_t *below= malloc((size_t)g_nvals * 4);
-    bscore_t *bs   = malloc((size_t)nh * sizeof(bscore_t));
-    if (!hold || !sum || !cnt || !ord || !hist || !below || !bs) {
-        free(hold); free(sum); free(cnt); free(ord);
-        free(hist); free(below); free(bs);
-        return PLO5_ERR_ARG;
+    /* runout list: pairs of extra board cards (flop), single river (turn),
+     * or none (river) */
+    int runA[1332], runB[1332], nrun;
+    if (nboard == 5) {
+        nrun = 1; runA[0] = -1; runB[0] = -1;
+    } else if (nboard == 4) {
+        nrun = nd;
+        for (int i = 0; i < nd; i++) { runA[i] = deck[i]; runB[i] = -1; }
+    } else {
+        int np2 = 0;
+        int pa[1332], pb[1332];
+        for (int i = 0; i < nd; i++)
+            for (int j = i + 1; j < nd; j++) { pa[np2] = deck[i]; pb[np2] = deck[j]; np2++; }
+        rng_t rng;
+        rng_seed(&rng, 0xB0A2D5EEDull);
+        for (int i = 0; i < np2 - 1; i++) {       /* Fisher-Yates */
+            int j = i + (int)rng_below(&rng, (uint32_t)(np2 - i));
+            int t = pa[i]; pa[i] = pa[j]; pa[j] = t;
+            t = pb[i]; pb[i] = pb[j]; pb[j] = t;
+        }
+        nrun = flop_runouts < np2 ? flop_runouts : np2;
+        for (int i = 0; i < nrun; i++) { runA[i] = pa[i]; runB[i] = pb[i]; }
     }
+
+    uint32_t nh = (uint32_t)choose64(nd, 5);
+    int rc = PLO5_ERR_ARG;
+    uint8_t (*hold)[5]  = malloc((size_t)nh * 5);
+    uint8_t (*shold)[5] = malloc((size_t)nh * 5);
+    uint32_t *sorig  = malloc((size_t)nh * 4);
+    uint16_t *hrk    = malloc((size_t)nh * 2);
+    uint32_t *gstart = malloc(((size_t)NRS + 1) * 4);
+    uint16_t *gkey   = malloc((size_t)NRS * 2);
+    float    *sum    = calloc(nh, 4);
+    uint16_t *cnt    = calloc(nh, 2);
+    uint32_t *hists  = malloc((size_t)nt * BT_RB * (size_t)g_nvals * 4);
+    uint16_t *nfhb   = malloc((size_t)BT_RB * NRS * 2);
+    uint16_t *flhb   = malloc((size_t)BT_RB * 8192 * 2);
+    float    *ptb    = malloc((size_t)BT_RB * (size_t)g_nvals * sizeof(float));
+    uint32_t *hist   = malloc((size_t)g_nvals * 4);
+    uint8_t  *alive  = anc ? malloc(nh) : NULL;
+    bscore_t *bs     = NULL;
+    uint8_t (*btc)[5] = NULL;
+    uint32_t *btx    = NULL;
+    uint32_t nh_out  = 0;
+    if (!hold || !shold || !sorig || !hrk || !gstart || !gkey || !sum ||
+        !cnt || !hists || !nfhb || !flhb || !ptb || !hist ||
+        (anc && !alive)) goto done;
+
     {
         uint32_t k = 0;
         for (int a = 0; a < nd - 4; a++)
@@ -827,115 +1589,156 @@ static int bt_build_core(const int *board, int nboard, int flop_runouts,
         }
     }
 
-    /* runout list: pairs of extra board cards (flop), single river (turn),
-     * or none (river) */
-    int runA[1332], runB[1332], nrun;
     if (nboard == 5) {
-        nrun = 1; runA[0] = -1; runB[0] = -1;
-    } else if (nboard == 4) {
-        nrun = nd;
-        for (int i = 0; i < nd; i++) { runA[i] = deck[i]; runB[i] = -1; }
-    } else {
-        int np2 = 0;
-        static int pa[1332], pb[1332];
-        for (int i = 0; i < nd; i++)
-            for (int j = i + 1; j < nd; j++) { pa[np2] = deck[i]; pb[np2] = deck[j]; np2++; }
-        rng_t rng;
-        rng_seed(&rng, 0xB0A2D5EEDull);
-        for (int i = 0; i < np2 - 1; i++) {       /* Fisher-Yates */
-            int j = i + (int)rng_below(&rng, (uint32_t)(np2 - i));
-            int t = pa[i]; pa[i] = pa[j]; pa[j] = t;
-            t = pb[i]; pb[i] = pb[j]; pb[j] = t;
+        if (anc) {
+            alivectx_t ac;
+            ac.hold = (const uint8_t (*)[5])hold;
+            ac.anc = anc;
+            ac.alive = alive;
+            parallel_for((int)nh, nt, bphase_alive, &ac);
         }
-        nrun = flop_runouts < np2 ? flop_runouts : np2;
-        for (int i = 0; i < nrun; i++) { runA[i] = pa[i]; runB[i] = pb[i]; }
+        rc = bt_build_river(board, hold, nh, alive, nt, out_cards, out_colex, out_n);
+        goto done;
     }
 
-    uint8_t *alive = NULL;
-    if (anc) {
-        alive = malloc(nh);
-        if (!alive) {
-            free(hold); free(sum); free(cnt); free(ord);
-            free(hist); free(below); free(bs);
-            return PLO5_ERR_ARG;
+    /* group holdings by rank multiset (stable counting sort) */
+    {
+        rkctx_t rk = { (const uint8_t (*)[5])hold, hrk };
+        parallel_for((int)nh, nt, bphase_rk, &rk);
+        gsort_t gs;
+        gs.hold = (const uint8_t (*)[5])hold;
+        gs.hrk = hrk;
+        gs.shold = shold;
+        gs.sorig = sorig;
+        gs.n = nh;
+        gs.nt = nt;
+        gs.cnt = hists;                         /* scratch: nt*NRS fits */
+        parallel_for(nt, nt, gsort_count, &gs);
+        uint32_t *pos = gstart;                 /* bucket ends */
+        {
+            uint32_t acc = 0;
+            for (int k = 0; k < NRS; k++) {
+                for (int t = 0; t < nt; t++) {
+                    uint32_t x = gs.cnt[(size_t)t * NRS + k];
+                    gs.cnt[(size_t)t * NRS + k] = acc;
+                    acc += x;
+                }
+                pos[k] = acc;
+            }
         }
-        alivectx_t ac;
-        ac.hold = (const uint8_t (*)[5])hold;
-        ac.anc = anc;
-        ac.alive = alive;
-        parallel_for((int)nh, nthreads, bphase_alive, &ac);
-    }
+        parallel_for(nt, nt, gsort_scatter, &gs);
+        /* compact non-empty buckets */
+        uint32_t prev = 0, ng = 0;
+        uint32_t *ends = hists;                 /* scratch, big enough */
+        for (int k = 0; k < NRS; k++) ends[k] = pos[k];
+        for (int k = 0; k < NRS; k++) {
+            if (ends[k] == prev) continue;
+            gstart[ng] = prev;
+            gkey[ng] = (uint16_t)k;
+            ng++;
+            prev = ends[k];
+        }
+        gstart[ng] = nh;
 
-    bctx_t ctx;
-    ctx.hold = (const uint8_t (*)[5])hold;
-    ctx.nh = nh;
-    ctx.alive = alive;
-    ctx.ord = ord; ctx.sum = sum; ctx.cnt = cnt;
-    ctx.below = below; ctx.hist = hist;
+        if (anc) {
+            alivectx_t ac;
+            ac.hold = (const uint8_t (*)[5])shold;
+            ac.anc = anc;
+            ac.alive = alive;
+            parallel_for((int)nh, nt, bphase_alive, &ac);
+        }
 
-    for (int r = 0; r < nrun; r++) {
-        uint32_t bkey[5];
-        for (int i = 0; i < nboard; i++) bkey[i] = card_key[board[i]];
-        int nb2 = nboard;
-        ctx.excl = 0;
-        if (runA[r] >= 0) { bkey[nb2++] = card_key[runA[r]]; ctx.excl |= 1ull << runA[r]; }
-        if (runB[r] >= 0) { bkey[nb2++] = card_key[runB[r]]; ctx.excl |= 1ull << runB[r]; }
-        make_trips(bkey, ctx.bt10);
+        /* slices of whole groups with about nh/nt holdings each */
+        uint32_t slice_g[65];
+        slice_g[0] = 0;
+        uint32_t g = 0;
+        for (int s = 1; s < nt; s++) {
+            uint64_t target = (uint64_t)nh * (uint64_t)s / (uint64_t)nt;
+            while (g < ng && gstart[g] < target) g++;
+            slice_g[s] = g;
+        }
+        slice_g[nt] = ng;
 
-        parallel_for((int)nh, nthreads, bphase_vals, &ctx);
+        btpass_t ctx;
+        memset(&ctx, 0, sizeof ctx);
+        ctx.shold = (const uint8_t (*)[5])shold;
+        ctx.alive = alive;
+        ctx.gstart = gstart;
+        ctx.gkey = gkey;
+        ctx.slice_g = slice_g;
+        ctx.sum = sum; ctx.cnt = cnt;
+        ctx.nslices = nt;
+        ctx.hist = hists;
+        ctx.board = board; ctx.nboard = nboard;
+        ctx.runA = runA; ctx.runB = runB;
+        for (int j = 0; j < BT_RB; j++) {
+            ctx.nfh[j] = nfhb + (size_t)j * NRS;
+            ctx.flh[j] = flhb + (size_t)j * 8192;
+            ctx.pt[j]  = ptb + (size_t)j * (size_t)g_nvals;
+        }
 
-        memset(hist, 0, (size_t)g_nvals * 4);
-        uint64_t total = 0;
-        for (uint32_t h = 0; h < nh; h++)
-            if (ord[h] != 0xFFFF) { hist[ord[h]]++; total++; }
-        uint32_t cum = 0;
-        for (int i = 0; i < g_nvals; i++) { below[i] = cum; cum += hist[i]; }
-        ctx.scale = total ? 100.0 / (double)total : 0.0;
+        for (int r0 = 0; r0 < nrun; r0 += BT_RB) {
+            int nr = nrun - r0 < BT_RB ? nrun - r0 : BT_RB;
+            ctx.r0 = r0;
+            ctx.nr = nr;
+            parallel_for(nr, nt, bphase_tables, &ctx);
+            parallel_for(nt, nt, bphase_hist, &ctx);
 
-        parallel_for((int)nh, nthreads, bphase_acc, &ctx);
-        if (progress) progress(r + 1, nrun, ud);
+            /* percentile tables for this block */
+            for (int j = 0; j < nr; j++) {
+                memset(hist, 0, (size_t)g_nvals * 4);
+                for (int t = 0; t < nt; t++) {
+                    const uint32_t *ht = hists + ((size_t)t * BT_RB + (size_t)j) * (size_t)g_nvals;
+                    for (int i = 0; i < g_nvals; i++) hist[i] += ht[i];
+                }
+                uint64_t total = 0;
+                for (int i = 0; i < g_nvals; i++) total += hist[i];
+                double scale = total ? 100.0 / (double)total : 0.0;
+                float *pt = (float *)ctx.pt[j];
+                uint32_t below = 0;
+                for (int i = 0; i < g_nvals; i++) {
+                    pt[i] = (float)(((double)below + 0.5 * (double)hist[i]) * scale);
+                    below += hist[i];
+                }
+            }
+            parallel_for(nt, nt, bphase_acc, &ctx);
+            if (progress) progress(r0 + nr, nrun, ud);
+        }
     }
 
     /* holdings that never scored are excluded entirely: under an ancestor
      * filter that means "did not survive"; without one it never happens
-     * in practice (a 5-card hand can't conflict with every runout) */
-    uint32_t nh_out = 0;
-    for (uint32_t h = 0; h < nh; h++) {
-        if (!cnt[h]) continue;
-        bs[nh_out].sc = sum[h] / (float)cnt[h];
-        bs[nh_out].h = h;
-        nh_out++;
+     * in practice (a 5-card hand can't conflict with every runout).
+     * Scores go back to enumeration order (ties break by it). */
+    free(hists); hists = NULL;
+    bs = malloc((size_t)nh * sizeof(bscore_t));
+    if (!bs) goto done;
+    {
+        scctx_t sc = { sum, cnt, sorig, bs };
+        parallel_for((int)nh, nt, bphase_scores, &sc);
     }
-    qsort(bs, nh_out, sizeof(bscore_t), bscore_cmp);
+    if (bscore_sort(bs, nh, nt) != PLO5_OK) goto done;
+    while (nh_out < nh && bs[nh_out].sc >= 0.0f) nh_out++;   /* unscored sort last */
 
-    uint8_t (*btc)[5] = nh_out ? malloc((size_t)nh_out * 5) : NULL;
-    uint32_t *btx = malloc((size_t)NCOMBO * 4);
-    if ((nh_out && !btc) || !btx) {
-        free(alive);
-        free(btc); free(btx);
-        free(hold); free(sum); free(cnt); free(ord);
-        free(hist); free(below); free(bs);
-        return PLO5_ERR_ARG;
+    if (!nh_out) { rc = PLO5_ERR_RANGE; goto done; }
+    btc = malloc((size_t)nh_out * 5);
+    btx = malloc((size_t)NCOMBO * 4);
+    if (!btc || !btx) { free(btc); free(btx); goto done; }
+    {
+        outctx_t oc = { bs, (const uint8_t (*)[5])hold, btc, btx };
+        parallel_for((int)NCOMBO, nt, bphase_clear, &oc);
+        parallel_for((int)nh_out, nt, bphase_out, &oc);
     }
-    memset(btx, 0xFF, (size_t)NCOMBO * 4);
-    for (uint32_t pos = 0; pos < nh_out; pos++) {
-        const uint8_t *cd = hold[bs[pos].h];
-        int c5[5];
-        for (int i = 0; i < 5; i++) {
-            btc[pos][i] = cd[i];
-            c5[i] = cd[i];
-        }
-        btx[colex5(c5)] = pos;      /* holdings are stored ascending */
-    }
-
-    free(alive);
-    free(hold); free(sum); free(cnt); free(ord);
-    free(hist); free(below); free(bs);
-    if (!nh_out) { free(btc); free(btx); return PLO5_ERR_RANGE; }
     *out_cards = btc;
     *out_colex = btx;
     *out_n = nh_out;
-    return PLO5_OK;
+    rc = PLO5_OK;
+
+done:
+    free(hold); free(shold); free(sorig); free(hrk); free(gstart);
+    free(gkey); free(sum); free(cnt); free(hists);
+    free(nfhb); free(flhb); free(ptb); free(hist); free(alive); free(bs);
+    return rc;
 }
 
 static void sort_board(int *b, int n)
@@ -1067,7 +1870,10 @@ int plo5_board_ranks_build2(const int *b1, int nb1, const int *b2, int nb2,
         }
     }
     free(xA); free(xB);
-    qsort(bs, nh, sizeof(bscore_t), bscore_cmp);
+    if (bscore_sort(bs, nh, nthreads) != PLO5_OK) {
+        free(hold); free(bs); free(btc); free(btx);
+        return PLO5_ERR_ARG;
+    }
     memset(btx, 0xFF, (size_t)NCOMBO * 4);
     for (uint32_t pos = 0; pos < nh; pos++) {
         const uint8_t *cd = hold[bs[pos].h];
@@ -1321,16 +2127,30 @@ int plo5_chain_percentile_hand(int slot, double pct, int out[5])
 
 /* ------------------------------------------------------------------ */
 /* Simulation                                                          */
+/*                                                                     */
+/* Pot shares are accumulated as integers: single board in units of    */
+/* 1/60 pot (1/cnt for cnt <= 6 is a whole number of units), double    */
+/* board in units of 1/120 (each board pays 60/cnt of them). Sums are  */
+/* then exact and independent of how the work is split over threads.   */
 /* ------------------------------------------------------------------ */
+
+#define SHARE_U1 60u
+#define SHARE_U2 120u
+
+static const uint32_t SHARE_OF[PLO5_MAX_PLAYERS + 1] = { 0, 60, 30, 20, 15, 12, 10 };
+
+/* evaluate this many boards or more before a fixed hand gets ptab_t */
+#define PTAB_MIN_BOARDS 20000
 
 typedef struct {
     int      nplayers;
     int      nboard;                 /* known board cards */
-    uint32_t bkey[5];                /* keys of known board cards */
+    int      bcard[5];               /* known board cards */
     int      db;                     /* double-board split pot */
     int      nboard2;
-    uint32_t bkey2[5];
-    combo_t  ppairs[PLO5_MAX_PLAYERS][10];
+    int      bcard2[5];
+    ohand_t  oh[PLO5_MAX_PLAYERS];   /* fixed hands */
+    const ptab_t *pt[PLO5_MAX_PLAYERS]; /* fixed hands' tables, or NULL */
     int      ptype[PLO5_MAX_PLAYERS];
     double   plo_[PLO5_MAX_PLAYERS], phi_[PLO5_MAX_PLAYERS];
     uint32_t rlo[PLO5_MAX_PLAYERS], rhi[PLO5_MAX_PLAYERS]; /* range slice */
@@ -1344,9 +2164,11 @@ typedef struct {
 
 typedef struct {
     const setup_t *st;
-    uint64_t trials;
+    int      mode;                   /* 0 MC, 1 exact, 2 exact double board */
+    uint64_t trials;                 /* MC: trials to run; out: boards scored */
     uint64_t seed;
-    double   sum[PLO5_MAX_PLAYERS], sum2[PLO5_MAX_PLAYERS];
+    uint64_t e0, e1;                 /* exact: range of runout ranks */
+    uint64_t sum[PLO5_MAX_PLAYERS], sum2[PLO5_MAX_PLAYERS];
     uint64_t nwin[PLO5_MAX_PLAYERS], ntie[PLO5_MAX_PLAYERS];
     uint64_t htcount[PLO5_MAX_PLAYERS][PLO5_NCAT];   /* board A / single board */
     uint64_t htcount_b[PLO5_MAX_PLAYERS][PLO5_NCAT]; /* board B, db mode only */
@@ -1354,68 +2176,68 @@ typedef struct {
     int      deck[52];
 } worker_t;
 
-static void score_board(const setup_t *st, const uint32_t bkey[5],
-                        combo_t rp[][10],
-                        double *sum, double *sum2,
-                        uint64_t *nwin, uint64_t *ntie,
-                        uint64_t htcount[][PLO5_NCAT])
+static inline uint16_t player_eval(const setup_t *st, int p, const ohand_t *rh,
+                                   const bview_t *bv)
 {
-    combo_t bt[10];
-    make_trips(bkey, bt);
+    if (st->pt[p]) return ptab_eval(st->pt[p], bv);
+    return ohand_eval(st->ptype[p] == PLO5_P_FIXED ? &st->oh[p] : &rh[p], bv);
+}
 
-    uint32_t bv[PLO5_MAX_PLAYERS], best = 0;
+static inline void score_board(const setup_t *st, const int bc[5],
+                               const ohand_t *rh, worker_t *w)
+{
+    bview_t bv;
+    bview_make(bc, &bv);
+
+    uint16_t v[PLO5_MAX_PLAYERS], best = 0;
     int cnt = 0, np = st->nplayers;
     for (int p = 0; p < np; p++) {
-        const combo_t *hp = st->ptype[p] == PLO5_P_FIXED ? st->ppairs[p] : rp[p];
-        uint32_t v = best_val(hp, bt);
-        bv[p] = v;
-        htcount[p][v >> 24]++;
-        if (v > best) { best = v; cnt = 1; }
-        else if (v == best) cnt++;
+        uint16_t x = player_eval(st, p, rh, &bv);
+        v[p] = x;
+        w->htcount[p][ord_cat[x]]++;
+        if (p == 0 || x > best) { best = x; cnt = 1; }
+        else if (x == best) cnt++;
     }
-    double share = 1.0 / (double)cnt;
+    uint64_t share = SHARE_OF[cnt];
     for (int p = 0; p < np; p++)
-        if (bv[p] == best) {
-            sum[p]  += share;
-            sum2[p] += share * share;
-            if (cnt == 1) nwin[p]++; else ntie[p]++;
+        if (v[p] == best) {
+            w->sum[p]  += share;
+            w->sum2[p] += share * share;
+            if (cnt == 1) w->nwin[p]++; else w->ntie[p]++;
         }
 }
 
 /* double-board scoring: each board pays half the pot to its best hand(s) */
-static void score_board_db(const setup_t *st, const uint32_t bkA[5],
-                           const uint32_t bkB[5], combo_t rp[][10],
-                           double *sum, double *sum2,
-                           uint64_t *nwin, uint64_t *ntie,
-                           uint64_t htcountA[][PLO5_NCAT],
-                           uint64_t htcountB[][PLO5_NCAT])
+static inline void score_board_db(const setup_t *st, const int bA[5],
+                                  const int bB[5], const ohand_t *rh,
+                                  worker_t *w)
 {
-    combo_t btA[10], btB[10];
-    make_trips(bkA, btA);
-    make_trips(bkB, btB);
+    bview_t vA, vB;
+    bview_make(bA, &vA);
+    bview_make(bB, &vB);
 
-    uint32_t vA[PLO5_MAX_PLAYERS], vB[PLO5_MAX_PLAYERS];
-    uint32_t bestA = 0, bestB = 0;
+    uint16_t xA[PLO5_MAX_PLAYERS], xB[PLO5_MAX_PLAYERS];
+    uint16_t bestA = 0, bestB = 0;
     int cA = 0, cB = 0, np = st->nplayers;
     for (int p = 0; p < np; p++) {
-        const combo_t *hp = st->ptype[p] == PLO5_P_FIXED ? st->ppairs[p] : rp[p];
-        vA[p] = best_val(hp, btA);
-        vB[p] = best_val(hp, btB);
-        htcountA[p][vA[p] >> 24]++;
-        htcountB[p][vB[p] >> 24]++;
-        if (vA[p] > bestA) { bestA = vA[p]; cA = 1; }
-        else if (vA[p] == bestA) cA++;
-        if (vB[p] > bestB) { bestB = vB[p]; cB = 1; }
-        else if (vB[p] == bestB) cB++;
+        uint16_t a = player_eval(st, p, rh, &vA);
+        uint16_t b = player_eval(st, p, rh, &vB);
+        xA[p] = a; xB[p] = b;
+        w->htcount[p][ord_cat[a]]++;
+        w->htcount_b[p][ord_cat[b]]++;
+        if (p == 0 || a > bestA) { bestA = a; cA = 1; }
+        else if (a == bestA) cA++;
+        if (p == 0 || b > bestB) { bestB = b; cB = 1; }
+        else if (b == bestB) cB++;
     }
     for (int p = 0; p < np; p++) {
-        int inA = vA[p] == bestA, inB = vB[p] == bestB;
+        int inA = xA[p] == bestA, inB = xB[p] == bestB;
         if (!inA && !inB) continue;
-        double share = (inA ? 0.5 / cA : 0.0) + (inB ? 0.5 / cB : 0.0);
-        sum[p]  += share;
-        sum2[p] += share * share;
-        if (inA && inB && cA == 1 && cB == 1) nwin[p]++;  /* clean scoop */
-        else ntie[p]++;
+        uint64_t share = (inA ? SHARE_OF[cA] : 0) + (inB ? SHARE_OF[cB] : 0);
+        w->sum[p]  += share;
+        w->sum2[p] += share * share;
+        if (inA && inB && cA == 1 && cB == 1) w->nwin[p]++;  /* clean scoop */
+        else w->ntie[p]++;
     }
 }
 
@@ -1431,10 +2253,10 @@ static void run_mc(worker_t *w)
     int need2 = st->db ? 5 - st->nboard2 : 0;
     int ndraw = need + need2 + 5 * st->nrand;
 
-    uint32_t bkey[5], bkey2[5];
-    memcpy(bkey, st->bkey, sizeof bkey);
-    memcpy(bkey2, st->bkey2, sizeof bkey2);
-    combo_t rpairs[PLO5_MAX_PLAYERS][10];
+    int bc[5], bc2[5];
+    memcpy(bc, st->bcard, sizeof bc);
+    memcpy(bc2, st->bcard2, sizeof bc2);
+    ohand_t rh[PLO5_MAX_PLAYERS];
 
     if (st->nrange == 0) {
         /* no range players: partial Fisher-Yates draw */
@@ -1444,23 +2266,17 @@ static void run_mc(worker_t *w)
                 int tmp = w->deck[i]; w->deck[i] = w->deck[j]; w->deck[j] = tmp;
             }
             for (int i = 0; i < need; i++)
-                bkey[st->nboard + i] = card_key[w->deck[i]];
+                bc[st->nboard + i] = w->deck[i];
             for (int i = 0; i < need2; i++)
-                bkey2[st->nboard2 + i] = card_key[w->deck[need + i]];
+                bc2[st->nboard2 + i] = w->deck[need + i];
             int di = need + need2;
             for (int p = 0; p < st->nplayers; p++)
                 if (st->ptype[p] == PLO5_P_RANDOM) {
-                    uint32_t hk[5];
-                    for (int i = 0; i < 5; i++) hk[i] = card_key[w->deck[di++]];
-                    make_pairs(hk, rpairs[p]);
+                    ohand_make(w->deck + di, &rh[p]);
+                    di += 5;
                 }
-            if (st->db)
-                score_board_db(st, bkey, bkey2, rpairs,
-                               w->sum, w->sum2, w->nwin, w->ntie,
-                               w->htcount, w->htcount_b);
-            else
-                score_board(st, bkey, rpairs, w->sum, w->sum2, w->nwin,
-                           w->ntie, w->htcount);
+            if (st->db) score_board_db(st, bc, bc2, rh, w);
+            else        score_board(st, bc, rh, w);
         }
         return;
     }
@@ -1468,6 +2284,16 @@ static void run_mc(worker_t *w)
     /* range players: sample their combo from the rank-table slice by
      * rejection against already-used cards, then fill boards and random
      * hands from the remaining deck (also by rejection) */
+    const uint8_t (*tab[PLO5_MAX_PLAYERS])[5];
+    int rp_list[PLO5_MAX_PLAYERS], nrp = 0;
+    for (int p = 0; p < st->nplayers; p++) {
+        if (st->ptype[p] != PLO5_P_RANGE) { tab[p] = NULL; continue; }
+        tab[p] = st->psrc[p] == 3 ? (const uint8_t (*)[5])g_chain[p].cards :
+                 st->psrc[p] == 2 ? (const uint8_t (*)[5])g_bt2_cards :
+                 st->psrc[p] == 1 ? (const uint8_t (*)[5])g_bt_cards :
+                                    (const uint8_t (*)[5])g_rk_cards;
+        rp_list[nrp++] = p;
+    }
     for (uint64_t t = 0; t < w->trials; t++) {
         uint64_t used = st->base_used;
 
@@ -1477,17 +2303,12 @@ static void run_mc(worker_t *w)
             int tries = 0;
             for (;;) {
                 uint32_t ix = st->rlo[p] + rng_below(&rng, span);
-                const uint8_t *cd = st->psrc[p] == 3 ? g_chain[p].cards[ix] :
-                                    st->psrc[p] == 2 ? g_bt2_cards[ix] :
-                                    st->psrc[p] == 1 ? g_bt_cards[ix] :
-                                                       g_rk_cards[ix];
+                const uint8_t *cd = tab[p][ix];
                 uint64_t m = (1ull << cd[0]) | (1ull << cd[1]) | (1ull << cd[2]) |
                              (1ull << cd[3]) | (1ull << cd[4]);
                 if (!(m & used)) {
                     used |= m;
-                    uint32_t hk[5];
-                    for (int i = 0; i < 5; i++) hk[i] = card_key[cd[i]];
-                    make_pairs(hk, rpairs[p]);
+                    ohand_make8(cd, &rh[p]);
                     break;
                 }
                 if (++tries >= 100000) { w->failed = 1; return; }
@@ -1499,7 +2320,7 @@ static void run_mc(worker_t *w)
                 uint64_t m = 1ull << cx;
                 if (!(m & used)) {
                     used |= m;
-                    bkey[st->nboard + i] = card_key[cx];
+                    bc[st->nboard + i] = cx;
                     break;
                 }
             }
@@ -1510,64 +2331,53 @@ static void run_mc(worker_t *w)
                 uint64_t m = 1ull << cx;
                 if (!(m & used)) {
                     used |= m;
-                    bkey2[st->nboard2 + i] = card_key[cx];
+                    bc2[st->nboard2 + i] = cx;
                     break;
                 }
             }
         }
         for (int p = 0; p < st->nplayers; p++) {
             if (st->ptype[p] != PLO5_P_RANDOM) continue;
-            uint32_t hk[5];
+            int hc[5];
             for (int i = 0; i < 5; i++) {
                 for (;;) {
                     int cx = w->deck[rng_below(&rng, (uint32_t)n)];
                     uint64_t m = 1ull << cx;
-                    if (!(m & used)) { used |= m; hk[i] = card_key[cx]; break; }
+                    if (!(m & used)) { used |= m; hc[i] = cx; break; }
                 }
             }
-            make_pairs(hk, rpairs[p]);
+            ohand_make(hc, &rh[p]);
         }
-        if (st->db)
-            score_board_db(st, bkey, bkey2, rpairs,
-                           w->sum, w->sum2, w->nwin, w->ntie,
-                           w->htcount, w->htcount_b);
-        else
-            score_board(st, bkey, rpairs, w->sum, w->sum2, w->nwin,
-                       w->ntie, w->htcount);
+        /* the rank tables are large and sampled at random: guess the next
+         * trial's picks (each player's first draw, assuming no rejection)
+         * from a copy of the generator and start fetching them now */
+        {
+            rng_t pk = rng;
+            for (int q = 0; q < nrp; q++) {
+                int p = rp_list[q];
+                PREFETCH(tab[p][st->rlo[p] + rng_below(&pk, st->rhi[p] - st->rlo[p])]);
+            }
+        }
+        if (st->db) score_board_db(st, bc, bc2, rh, w);
+        else        score_board(st, bc, rh, w);
     }
 }
 
-static void run_exact(const setup_t *st, worker_t *w)
+static uint64_t choose64(int n, int k);
+
+/* idx <- the rank-th (0-based) k-combination of [0,n) in lexicographic order */
+static void comb_unrank(uint64_t rank, int k, int n, int *idx)
 {
-    int k = 5 - st->nboard, n = st->navail;
-    uint32_t bkey[5];
-    memcpy(bkey, st->bkey, sizeof bkey);
-    combo_t dummy[PLO5_MAX_PLAYERS][10];
-
-    if (k == 0) {
-        score_board(st, bkey, dummy, w->sum, w->sum2, w->nwin, w->ntie,
-                   w->htcount);
-        w->trials = 1;
-        return;
+    int x = 0;
+    for (int i = 0; i < k; i++) {
+        for (;;) {
+            uint64_t c = choose64(n - 1 - x, k - 1 - i);
+            if (rank < c) break;
+            rank -= c;
+            x++;
+        }
+        idx[i] = x++;
     }
-
-    int idx[5];
-    for (int i = 0; i < k; i++) idx[i] = i;
-    uint64_t count = 0;
-    for (;;) {
-        for (int i = 0; i < k; i++)
-            bkey[st->nboard + i] = card_key[st->avail[idx[i]]];
-        score_board(st, bkey, dummy, w->sum, w->sum2, w->nwin, w->ntie,
-                   w->htcount);
-        count++;
-
-        int i = k - 1;
-        while (i >= 0 && idx[i] == n - k + i) i--;
-        if (i < 0) break;
-        idx[i]++;
-        for (int j = i + 1; j < k; j++) idx[j] = idx[j - 1] + 1;
-    }
-    w->trials = count;
 }
 
 /* advance a k-combination over [0,n); returns 0 when exhausted */
@@ -1581,58 +2391,152 @@ static int comb_next(int *idx, int k, int n)
     return 1;
 }
 
-static void run_exact_db(const setup_t *st, worker_t *w)
+/* exact, no known board cards, every hand fixed with ptab_t: the deck is
+ * in card order, so each board's ranks come out sorted and its rank
+ * multiset index, suit counts and suit masks are kept as prefix sums
+ * over the 5 positions, updated only from the position that changed */
+static void run_exact_preflop(worker_t *w)
 {
-    int k1 = 5 - st->nboard, k2 = 5 - st->nboard2, n = st->navail;
-    uint32_t bkA[5], bkB[5];
-    memcpy(bkA, st->bkey, sizeof bkA);
-    memcpy(bkB, st->bkey2, sizeof bkB);
-    combo_t dummy[PLO5_MAX_PLAYERS][10];
-    uint64_t count = 0;
-
-    int i1[5];
-    for (int i = 0; i < k1; i++) i1[i] = i;
-    do {
-        for (int i = 0; i < k1; i++)
-            bkA[st->nboard + i] = card_key[st->avail[i1[i]]];
-        /* remaining deck for board B */
-        int rem[52], nr = 0, s = 0;
-        for (int i = 0; i < n; i++) {
-            if (s < k1 && i1[s] == i) { s++; continue; }
-            rem[nr++] = st->avail[i];
+    const setup_t *st = w->st;
+    const int n = st->navail, np = st->nplayers;
+    int idx[5];
+    uint32_t P[6], S[6];
+    uint64_t M[6];
+    P[0] = 0; S[0] = 0; M[0] = 0;
+    comb_unrank(w->e0, 5, n, idx);
+    int from = 0;
+    for (uint64_t e = w->e0; e < w->e1; e++) {
+        for (int i = from; i < 5; i++) {
+            int c = st->avail[idx[i]];
+            P[i + 1] = P[i] + rs_colex[i][c >> 2];
+            S[i + 1] = S[i] + c_snib[c];
+            M[i + 1] = M[i] | (uint64_t)c_rbit[c] << (16 * (c & 3));
         }
-        int i2[5];
-        for (int i = 0; i < k2; i++) i2[i] = i;
-        do {
-            for (int i = 0; i < k2; i++)
-                bkB[st->nboard2 + i] = card_key[rem[i2[i]]];
-            score_board_db(st, bkA, bkB, dummy,
-                           w->sum, w->sum2, w->nwin, w->ntie,
-                           w->htcount, w->htcount_b);
-            count++;
-        } while (k2 > 0 && comb_next(i2, k2, nr));
-    } while (k1 > 0 && comb_next(i1, k1, n));
-    w->trials = count;
+        uint32_t bi = P[5];
+        uint32_t f = (S[5] + 0x5555u) & 0x8888u;
+        int fs = -1;
+        uint32_t fi = 0;
+        if (f) {
+            fs = f == 0x8u ? 0 : f == 0x80u ? 1 : f == 0x800u ? 2 : 3;
+            fi = fm_idx[(M[5] >> (16 * fs)) & 0x1FFF];
+        }
+        uint16_t v[PLO5_MAX_PLAYERS], best = 0;
+        int cnt = 0;
+        for (int p = 0; p < np; p++) {
+            const ptab_t *t = st->pt[p];
+            uint16_t x = t->nf[bi];
+            if (fs >= 0 && t->fl[fs][fi] > x) x = t->fl[fs][fi];
+            v[p] = x;
+            w->htcount[p][ord_cat[x]]++;
+            if (p == 0 || x > best) { best = x; cnt = 1; }
+            else if (x == best) cnt++;
+        }
+        uint64_t share = SHARE_OF[cnt];
+        for (int p = 0; p < np; p++)
+            if (v[p] == best) {
+                w->sum[p]  += share;
+                w->sum2[p] += share * share;
+                if (cnt == 1) w->nwin[p]++; else w->ntie[p]++;
+            }
+        /* advance; 'from' = first position that changed */
+        int i = 4;
+        while (i >= 0 && idx[i] == n - 5 + i) i--;
+        if (i < 0) break;
+        idx[i]++;
+        for (int j = i + 1; j < 5; j++) idx[j] = idx[j - 1] + 1;
+        from = i;
+    }
+    w->trials = w->e1 - w->e0;
+}
+
+/* exact: score runouts [e0, e1) in lexicographic order */
+static void run_exact(worker_t *w)
+{
+    const setup_t *st = w->st;
+    int k = 5 - st->nboard, n = st->navail;
+    int bc[5];
+    memcpy(bc, st->bcard, sizeof bc);
+    w->trials = 0;
+    if (w->e1 <= w->e0) return;
+    if (st->nboard == 0) {
+        int all_pt = 1;
+        for (int p = 0; p < st->nplayers; p++) if (!st->pt[p]) all_pt = 0;
+        if (all_pt) { run_exact_preflop(w); return; }
+    }
+
+    int idx[5];
+    comb_unrank(w->e0, k, n, idx);
+    for (uint64_t e = w->e0; e < w->e1; e++) {
+        for (int i = 0; i < k; i++) bc[st->nboard + i] = st->avail[idx[i]];
+        score_board(st, bc, NULL, w);
+        comb_next(idx, k, n);
+    }
+    w->trials = w->e1 - w->e0;
+}
+
+/* exact double board: flat rank e = boardA_rank * nB + boardB_rank, where
+ * board B is drawn from the cards board A leaves */
+static void run_exact_db(worker_t *w)
+{
+    const setup_t *st = w->st;
+    int k1 = 5 - st->nboard, k2 = 5 - st->nboard2, n = st->navail;
+    int bA[5], bB[5];
+    memcpy(bA, st->bcard, sizeof bA);
+    memcpy(bB, st->bcard2, sizeof bB);
+    w->trials = 0;
+    if (w->e1 <= w->e0) return;
+
+    uint64_t nB = choose64(n - k1, k2);
+    int i1[5], i2[5], rem[52], nr = 0;
+    comb_unrank(w->e0 / nB, k1, n, i1);
+    comb_unrank(w->e0 % nB, k2, n - k1, i2);
+    int fresh = 1;
+    for (uint64_t e = w->e0; e < w->e1; e++) {
+        if (fresh) {
+            for (int i = 0; i < k1; i++) bA[st->nboard + i] = st->avail[i1[i]];
+            nr = 0;
+            for (int i = 0, s = 0; i < n; i++) {
+                if (s < k1 && i1[s] == i) { s++; continue; }
+                rem[nr++] = st->avail[i];
+            }
+            fresh = 0;
+        }
+        for (int i = 0; i < k2; i++) bB[st->nboard2 + i] = rem[i2[i]];
+        score_board_db(st, bA, bB, NULL, w);
+        if (!comb_next(i2, k2, nr)) {
+            for (int i = 0; i < k2; i++) i2[i] = i;
+            comb_next(i1, k1, n);
+            fresh = 1;
+        }
+    }
+    w->trials = w->e1 - w->e0;
 }
 
 /* ------------------------------------------------------------------ */
 /* Threads (Win32 on Windows, pthreads elsewhere)                      */
 /* ------------------------------------------------------------------ */
 
+static void run_worker(worker_t *w)
+{
+    if (w->mode == 1)      run_exact(w);
+    else if (w->mode == 2) run_exact_db(w);
+    else                   run_mc(w);
+}
+
 #ifdef _WIN32
-static DWORD WINAPI thread_main(LPVOID p) { run_mc((worker_t *)p); return 0; }
+static DWORD WINAPI thread_main(LPVOID p) { run_worker((worker_t *)p); return 0; }
 #else
-static void *thread_main(void *p) { run_mc((worker_t *)p); return NULL; }
+static void *thread_main(void *p) { run_worker((worker_t *)p); return NULL; }
 #endif
 
-static void run_mc_threads(worker_t *ws, int nt)
+static void run_threads(worker_t *ws, int nt)
 {
-    if (nt <= 1) { run_mc(&ws[0]); return; }
+    if (nt <= 1) { run_worker(&ws[0]); return; }
 #ifdef _WIN32
     HANDLE th[64];
     for (int i = 0; i < nt; i++) {
         th[i] = CreateThread(NULL, 0, thread_main, &ws[i], 0, NULL);
-        if (!th[i]) { run_mc(&ws[i]); }        /* degrade gracefully */
+        if (!th[i]) { run_worker(&ws[i]); }    /* degrade gracefully */
     }
     for (int i = 0; i < nt; i++)
         if (th[i]) { WaitForSingleObject(th[i], INFINITE); CloseHandle(th[i]); }
@@ -1641,7 +2545,7 @@ static void run_mc_threads(worker_t *ws, int nt)
     int ok[64];
     for (int i = 0; i < nt; i++) {
         ok[i] = pthread_create(&th[i], NULL, thread_main, &ws[i]) == 0;
-        if (!ok[i]) run_mc(&ws[i]);
+        if (!ok[i]) run_worker(&ws[i]);
     }
     for (int i = 0; i < nt; i++)
         if (ok[i]) pthread_join(th[i], NULL);
@@ -1703,12 +2607,9 @@ static int equity_core(const plo5_player *players, int nplayers,
         st.ptype[p] = pl->type;
         switch (pl->type) {
         case PLO5_P_FIXED: {
-            uint32_t hk[5];
-            for (int i = 0; i < 5; i++) {
+            for (int i = 0; i < 5; i++)
                 if ((rc = take_card(pl->cards[i], &used)) != PLO5_OK) return rc;
-                hk[i] = card_key[pl->cards[i]];
-            }
-            make_pairs(hk, st.ppairs[p]);
+            ohand_make(pl->cards, &st.oh[p]);
             break;
         }
         case PLO5_P_RANDOM:
@@ -1731,11 +2632,11 @@ static int equity_core(const plo5_player *players, int nplayers,
 
     for (int i = 0; i < nboard; i++) {
         if ((rc = take_card(board[i], &used)) != PLO5_OK) return rc;
-        st.bkey[i] = card_key[board[i]];
+        st.bcard[i] = board[i];
     }
     for (int i = 0; i < st.nboard2; i++) {
         if ((rc = take_card(board2[i], &used)) != PLO5_OK) return rc;
-        st.bkey2[i] = card_key[board2[i]];
+        st.bcard2[i] = board2[i];
     }
     for (int i = 0; i < ndead; i++)
         if ((rc = take_card(dead[i], &used)) != PLO5_OK) return rc;
@@ -1821,51 +2722,62 @@ static int equity_core(const plo5_player *players, int nplayers,
     int exact = (st.nrand == 0) && (st.nrange == 0) &&
                 combos > 0 && combos <= max_enum;
 
-    if (exact) {
-        worker_t *w = calloc(1, sizeof *w);
-        if (!w) return PLO5_ERR_ARG;
-        w->st = &st;
-        if (db) run_exact_db(&st, w);
-        else    run_exact(&st, w);
-        out->exact = 1;
-        out->samples = w->trials;
-        for (int p = 0; p < nplayers; p++) {
-            double n = (double)w->trials;
-            out->equity[p] = w->sum[p] / n;
-            out->win[p]    = (double)w->nwin[p] / n;
-            out->tie[p]    = (double)w->ntie[p] / n;
-            out->ci95[p]   = 0.0;
-            for (int c = 0; c < PLO5_NCAT; c++) {
-                out->hand_type[p][c] = (double)w->htcount[p][c] / n;
-                out->hand_type_b[p][c] = db ? (double)w->htcount_b[p][c] / n : 0.0;
-            }
-        }
-        free(w);
-        return PLO5_OK;
-    }
+    if (!exact && trials == 0) return PLO5_ERR_TRIALS;
 
-    if (trials == 0) return PLO5_ERR_TRIALS;
+    /* fixed hands scored against many boards get their own tables */
+    uint64_t nboards = (exact ? combos : trials) * (db ? 2u : 1u);
+    ptab_t *ptabs = NULL;
+    if (nboards >= PTAB_MIN_BOARDS) {
+        int nfix = 0;
+        for (int p = 0; p < nplayers; p++) nfix += st.ptype[p] == PLO5_P_FIXED;
+        if (nfix) ptabs = malloc((size_t)nfix * sizeof *ptabs);
+        if (ptabs) {
+            int k = 0;
+            for (int p = 0; p < nplayers; p++)
+                if (st.ptype[p] == PLO5_P_FIXED) {
+                    ptab_make(&st.oh[p], &ptabs[k]);
+                    st.pt[p] = &ptabs[k++];
+                }
+        }
+    }
 
     int nt = nthreads < 1 ? 1 : nthreads;
     if (nt > 64) nt = 64;
-    if ((uint64_t)nt > trials) nt = (int)trials;
+    uint64_t units = exact ? combos : trials;
+    if (exact) {
+        /* below ~16k runouts per thread, spawning costs more than it saves */
+        uint64_t cap = combos / 16384u;
+        if (cap < 1) cap = 1;
+        if ((uint64_t)nt > cap) nt = (int)cap;
+    }
+    if ((uint64_t)nt > units) nt = (int)units;
 
     worker_t *ws = calloc((size_t)nt, sizeof *ws);
-    if (!ws) return PLO5_ERR_ARG;
+    if (!ws) { free(ptabs); return PLO5_ERR_ARG; }
 
-    uint64_t per = trials / (uint64_t)nt, rem = trials % (uint64_t)nt;
+    uint64_t per = units / (uint64_t)nt, rem = units % (uint64_t)nt;
+    uint64_t at = 0;
     for (int i = 0; i < nt; i++) {
         ws[i].st = &st;
-        ws[i].trials = per + (i == 0 ? rem : 0);
-        uint64_t s = seed + (uint64_t)i;
-        ws[i].seed = splitmix64(&s);
+        if (exact) {
+            ws[i].mode = db ? 2 : 1;
+            ws[i].e0 = at;
+            at += per + ((uint64_t)i < rem ? 1 : 0);
+            ws[i].e1 = at;
+        } else {
+            ws[i].mode = 0;
+            ws[i].trials = per + (i == 0 ? rem : 0);
+            uint64_t s = seed + (uint64_t)i;
+            ws[i].seed = splitmix64(&s);
+        }
     }
-    run_mc_threads(ws, nt);
+    run_threads(ws, nt);
+    free(ptabs);
 
     for (int i = 0; i < nt; i++)
         if (ws[i].failed) { free(ws); return PLO5_ERR_RANGE; }
 
-    double sum[PLO5_MAX_PLAYERS] = {0}, sum2[PLO5_MAX_PLAYERS] = {0};
+    uint64_t sum[PLO5_MAX_PLAYERS] = {0}, sum2[PLO5_MAX_PLAYERS] = {0};
     uint64_t nwin[PLO5_MAX_PLAYERS] = {0}, ntie[PLO5_MAX_PLAYERS] = {0};
     uint64_t htcount[PLO5_MAX_PLAYERS][PLO5_NCAT] = {{0}};
     uint64_t htcount_b[PLO5_MAX_PLAYERS][PLO5_NCAT] = {{0}};
@@ -1885,17 +2797,18 @@ static int equity_core(const plo5_player *players, int nplayers,
     }
     free(ws);
 
-    out->exact = 0;
+    out->exact = exact;
     out->samples = total;
     double n = (double)total;
+    double u = db ? (double)SHARE_U2 : (double)SHARE_U1;
     for (int p = 0; p < nplayers; p++) {
-        double eq  = sum[p] / n;
-        double var = sum2[p] / n - eq * eq;
+        double eq  = (double)sum[p] / (u * n);
+        double var = (double)sum2[p] / (u * u * n) - eq * eq;
         if (var < 0) var = 0;
         out->equity[p] = eq;
         out->win[p]    = (double)nwin[p] / n;
         out->tie[p]    = (double)ntie[p] / n;
-        out->ci95[p]   = 1.96 * sqrt(var / n);
+        out->ci95[p]   = exact ? 0.0 : 1.96 * sqrt(var / n);
         for (int c = 0; c < PLO5_NCAT; c++) {
             out->hand_type[p][c] = (double)htcount[p][c] / n;
             out->hand_type_b[p][c] = db ? (double)htcount_b[p][c] / n : 0.0;

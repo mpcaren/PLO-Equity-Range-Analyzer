@@ -101,7 +101,7 @@ Every possible holding is ranked by strength; percentile 0 = weakest,
   are ranked on that board — river by exact made-hand strength, turn by
   average showdown percentile over all rivers (exact), flop by average
   showdown percentile over sampled runouts (`--runouts`, default 100).
-  Built on demand in ~1–5 s (multithreaded, cached per board).
+  Built on demand in ~0.1–0.3 s (multithreaded, cached per board).
 
 A **range player** is a percentile band of whichever distribution matches
 the board in play: `"10-40"` preflop means the 10th–40th percentile
