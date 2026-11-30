@@ -29,6 +29,45 @@ your server port/password defaults) so you never have to tell the tools
 about your hardware again. Settings live in `plo5config.ini` next to the
 executables; command-line flags always override it.
 
+## Desktop app (desktop/) and the Rust engine (engine/)
+
+**PLO5 Equity Lab** is a cross-platform desktop app built with Tauri and
+Rust, with everything the web UI has: equity calculator, ranges with
+street filters, double board, hand finder, hand-type breakdown and both
+trainers. It has a polished, animated interface, and the rank table can be
+built in-app with a progress bar.
+
+It runs on **`engine/`, a Rust port of the C engine** that gives
+bit-identical results (same seeds, same numbers, interchangeable
+`plo5rank.bin`), verified by differential tests that compile the C engine
+alongside it. Quick start (needs Rust, Node.js and Tauri's
+[prerequisites](https://tauri.app/start/prerequisites/)):
+
+```
+cd desktop
+npm install
+npm run dev          (npm run dist builds an installer)
+```
+
+See [desktop/README.md](desktop/README.md) for packaging and usage tips,
+and [engine/README.md](engine/README.md) for the engine crate and its
+tests.
+
+### Native version (native/)
+
+The same app rebuilt entirely in Rust, with a [Slint](https://slint.dev)
+interface instead of a web view: no HTML, JavaScript or browser engine,
+and the animations (cards flying between deck and slots, gliding
+selection ring, springy controls, counting numbers) are implemented
+natively. One self-contained executable; needs only Rust to build:
+
+```
+cargo run --release -p plo5-native
+```
+
+See [native/README.md](native/README.md) (including a note on Slint's
+licence).
+
 ## Double board (split pot)
 
 Available everywhere as a mode/toggle:
@@ -60,8 +99,12 @@ src/     plo5.h plo5.c   engine library
          setup.c         one-time machine setup/calibration (plo5setup)
          cfg.h cfg.c     plo5config.ini reader
          gui.c quiz.c    Win32 GUI + equity quiz
-         web.c           local web server + JSON API (plo5web)
+         api.h api.c     the JSON API, transport-independent (any OS)
+         web.c           local web server for the API (plo5web, Windows)
 web/     React web UI (no build step; served by plo5web)
+engine/                  Rust port of the engine + JSON API (crate `plo5`)
+desktop/                 desktop app (Tauri + React) on the Rust engine
+native/                  the same app, native Rust + Slint (no web view)
 tests/   tests.c         unit tests
 rplo5/                   R package (src/ holds a copy of the engine)
 ```
