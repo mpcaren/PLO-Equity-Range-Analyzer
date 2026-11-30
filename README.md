@@ -16,7 +16,7 @@ git clone https://github.com/mpcaren/PLO-Equity-Range-Analyzer.git
 cd PLO-Equity-Range-Analyzer
 build.bat        (MSVC — or: make)
 plo5setup        one time only: detects your CPU, benchmarks it,
-                 builds the preflop rank table (~2-3 min) and writes
+                 builds the preflop rank table (~1 min) and writes
                  plo5config.ini with presets calibrated to this machine
 plo5web          browser UI at http://127.0.0.1:8722
 plo5web --lan    also serve other devices (password-protected)
@@ -83,7 +83,7 @@ window (bitmap-scale it), which throws off layout on displays running
 above 100% scaling — the manifest is what actually fixes that, not the
 runtime `SetProcessDpiAwarenessContext` call (kept only as a fallback).
 
-First run: `plo5setup` builds the preflop rank table once (~2.5 min;
+First run: `plo5setup` builds the preflop rank table once (~1 min on 4 cores;
 writes `plo5rank.bin` next to the exe — generated, not checked in) and
 calibrates `plo5config.ini`. Equivalent manual route:
 `plo5calc --gen-ranks --threads 0`.
@@ -95,7 +95,7 @@ Every possible holding is ranked by strength; percentile 0 = weakest,
 
 - **Preflop:** all 2,598,960 starting hands ranked by heads-up equity vs a
   random hand (134,459 suit-isomorphic classes, Monte Carlo). Built once
-  with `plo5calc --gen-ranks` (~2.5 min) into `plo5rank.bin` (~24 MB),
+  with `plo5calc --gen-ranks` (~1 min on 4 cores) into `plo5rank.bin` (~24 MB),
   loaded automatically afterwards.
 - **Board-conditional:** given a flop/turn/river, all remaining holdings
   are ranked on that board — river by exact made-hand strength, turn by
