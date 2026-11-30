@@ -44,7 +44,12 @@ and rank-table generation against the C engine, requiring exact equality.
 Tests that need `plo5rank.bin` use the one in the repository root when
 present.
 
-Speed matches the GCC-built C engine for equity and rank-table generation.
-Building a board ranking is about 15% slower; the same C code built with
-clang (LLVM, like rustc) is slower by the same amount, so it is a code
-generation difference rather than extra work.
+Speed matches the C engine. Both evaluate Omaha hands through
+rank-multiset tables rather than the 100 two-plus-three card combinations:
+the best non-flush hand depends only on ranks, so init tabulates the best
+value per board rank multiset for every hole rank pair, plus a flush table
+per board suit pattern; a hand costs 10 lookups, and a hand fixed over
+many boards gets its own tables and costs one. Board rankings group the
+holdings by rank multiset and run the runouts in blocks; exact enumeration
+is multithreaded. Pot shares are summed as integers (sixtieths of a pot),
+so results do not depend on the thread count.

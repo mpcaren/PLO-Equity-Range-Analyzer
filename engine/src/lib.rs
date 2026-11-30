@@ -5,7 +5,8 @@
 //!
 //! Card id = rank*4 + suit (rank 0='2'..12='A'; suit 0=c 1=d 2=h 3=s).
 //! Omaha rules: exactly 2 hole cards + exactly 3 board cards, best of the
-//! C(5,2) x C(5,3) = 100 combinations.
+//! C(5,2) x C(5,3) = 100 combinations (evaluated through rank-multiset
+//! tables, see [`eval`]).
 //!
 //! [`Engine`] owns the caches the C library kept in globals (preflop rank
 //! table, board-conditional rankings, per-player chain rankings). Methods
@@ -30,7 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use equity::{EquityResult, Player};
-use eval::{make_trips, sort_small, tables, Combo};
+use eval::{sort_small, tables, OHand, NRS};
 use rng::{splitmix64, Rng};
 
 pub const MAX_PLAYERS: usize = 6;
@@ -216,20 +217,73 @@ fn par_each<T: Send>(out: &mut [T], nt: usize, f: &(impl Fn(usize, &mut T) + Syn
     });
 }
 
-/// run `f(start_index, chunk)` over `out` split into `nt` contiguous chunks
-fn par_chunks<T: Send>(out: &mut [T], nt: usize, f: &(impl Fn(usize, &mut [T]) + Sync)) {
-    let n = out.len();
+/// a raw pointer that threads may share, for scatters whose targets are
+/// provably distinct (each use states why)
+#[derive(Clone, Copy)]
+struct SyncPtr<T>(*mut T);
+unsafe impl<T> Send for SyncPtr<T> {}
+unsafe impl<T> Sync for SyncPtr<T> {}
+
+impl<T> SyncPtr<T> {
+    /// SAFETY: `i` must be in bounds of the allocation and no other thread
+    /// may access element `i` concurrently
+    #[inline(always)]
+    unsafe fn write(self, i: usize, v: T) {
+        unsafe { self.0.add(i).write(v) }
+    }
+}
+
+/// run `f(chunk_index, lo, hi)` for `nt` contiguous chunks of [0, n)
+fn par_ranges(n: usize, nt: usize, f: &(impl Fn(usize, usize, usize) + Sync)) {
     let nt = nt.clamp(1, 64).min(n.max(1));
     if nt == 1 {
-        f(0, out);
+        f(0, 0, n);
         return;
     }
-    let per = n.div_ceil(nt);
     std::thread::scope(|s| {
-        for (k, chunk) in out.chunks_mut(per).enumerate() {
-            s.spawn(move || f(k * per, chunk));
+        for k in 0..nt {
+            s.spawn(move || f(k, n * k / nt, n * (k + 1) / nt));
         }
     });
+}
+
+/// Stable parallel counting sort of `0..keys.len()` by key (< nkeys):
+/// returns, for each key, the start of its run in the output, and calls
+/// `place(i, pos)` once per element with its distinct output position.
+fn par_counting_sort(keys: &[u16], nkeys: usize, nt: usize, place: &(impl Fn(usize, usize) + Sync)) -> Vec<u32> {
+    let n = keys.len();
+    let nt = nt.clamp(1, 64).min(n.max(1));
+    let mut cnt = vec![vec![0u32; nkeys]; nt];
+    std::thread::scope(|s| {
+        for (k, c) in cnt.iter_mut().enumerate() {
+            s.spawn(move || {
+                for &x in &keys[n * k / nt..n * (k + 1) / nt] {
+                    c[x as usize] += 1;
+                }
+            });
+        }
+    });
+    let mut start = vec![0u32; nkeys + 1];
+    let mut acc = 0u32;
+    for key in 0..nkeys {
+        start[key] = acc;
+        for c in cnt.iter_mut() {
+            let x = c[key];
+            c[key] = acc;
+            acc += x;
+        }
+    }
+    start[nkeys] = acc;
+    let cnt = &cnt;
+    par_ranges(n, nt, &|k, lo, hi| {
+        let mut off = cnt[k].clone();
+        for i in lo..hi {
+            let key = keys[i] as usize;
+            place(i, off[key] as usize);
+            off[key] += 1;
+        }
+    });
+    start
 }
 
 /// ancestor ranking used to restrict a later street's ranking to the
@@ -529,7 +583,7 @@ impl Engine {
         });
         drop(la);
         drop(lb);
-        let list = finish_ranking(&hold, bs);
+        let list = finish_ranking(&hold, bs, self.threads);
         self.bt2 = Some((sorted(b1), sorted(b2), list));
         Ok(())
     }
@@ -629,118 +683,441 @@ impl Engine {
             }
         }
 
-        let alive: Option<Vec<bool>> = anc.map(|a| {
-            let mut alive = vec![false; nh];
-            let n = a.list.len() as f64;
-            par_each(&mut alive, self.threads, &|h, out: &mut bool| {
-                let r = a.list.of_colex[t.colex5(hold[h].map(|x| x as usize)) as usize];
-                if r == INVALID {
-                    *out = false;
-                } else {
-                    let pct = (r as f64 + 0.5) * 100.0 / n;
-                    *out = pct >= a.lo && pct < a.hi;
-                }
-            });
-            alive
-        });
+        let alive_of = |hl: &[[u8; 5]]| -> Option<Vec<bool>> {
+            anc.map(|a| {
+                let mut alive = vec![false; hl.len()];
+                let n = a.list.len() as f64;
+                par_each(&mut alive, self.threads, &|h, out: &mut bool| {
+                    let r = a.list.of_colex[t.colex5(hl[h].map(|x| x as usize)) as usize];
+                    *out = r != INVALID && {
+                        let pct = (r as f64 + 0.5) * 100.0 / n;
+                        pct >= a.lo && pct < a.hi
+                    };
+                });
+                alive
+            })
+        };
+        let nt = self.threads.clamp(1, 64);
 
-        let nvals = t.vals.len();
-        let mut ord = vec![0u16; nh];
-        let mut acc = vec![(0f32, 0u16); nh];
-        let mut hist = vec![0u32; nvals];
-        let mut below = vec![0u32; nvals];
-        let nrun = runs.len() as u32;
-        for (r, &(ra, rb)) in runs.iter().enumerate() {
+        if board.len() == 5 {
+            let alive = alive_of(&hold);
+            return river_ranking(board, &hold, alive.as_deref(), nt);
+        }
+
+        // group holdings by rank multiset (stable counting sort)
+        let mut hrk = vec![0u16; nh];
+        par_each(&mut hrk, nt, &|h, k: &mut u16| *k = t.rs_index_of(&hold[h]) as u16);
+        let mut shold = vec![[0u8; 5]; nh];
+        let mut sorig = vec![0u32; nh];
+        let start = {
+            let (sp, op) = (SyncPtr(shold.as_mut_ptr()), SyncPtr(sorig.as_mut_ptr()));
+            // SAFETY: the counting sort hands every holding a distinct position < nh
+            par_counting_sort(&hrk, NRS, nt, &|h, p| unsafe {
+                sp.write(p, hold[h]);
+                op.write(p, h as u32);
+            })
+        };
+        let mut gstart: Vec<u32> = Vec::new();
+        let mut gkey: Vec<u16> = Vec::new();
+        for k in 0..NRS {
+            if start[k + 1] > start[k] {
+                gstart.push(start[k]);
+                gkey.push(k as u16);
+            }
+        }
+        gstart.push(nh as u32);
+        drop(hrk);
+        let alive = alive_of(&shold);
+        let ng = gkey.len();
+
+        // slices of whole groups with about nh/nt holdings each
+        let mut slice_g = vec![0usize; nt + 1];
+        let mut g = 0;
+        for s in 1..nt {
+            let target = (nh * s / nt) as u32;
+            while g < ng && gstart[g] < target {
+                g += 1;
+            }
+            slice_g[s] = g;
+        }
+        slice_g[nt] = ng;
+        let slices: Vec<(usize, usize)> = (0..nt).map(|s| (slice_g[s], slice_g[s + 1])).collect();
+
+        let nv = t.vals.len();
+        let mut sum = vec![0f32; nh];
+        let mut cnt = vec![0u16; nh];
+        let mut hists = vec![vec![0u32; RB * nv]; nt];
+        let mut nfh = vec![0u16; RB * NRS];
+        let mut flh = vec![0u16; RB * 8192];
+        let mut pt = vec![0f32; RB * nv];
+        let mut hist = vec![0u32; nv];
+        let nrun = runs.len();
+        let gr = Groups { shold: &shold, alive: alive.as_deref(), gstart: &gstart, gkey: &gkey };
+
+        let mut r0 = 0;
+        while r0 < nrun {
             if self.cancelled() {
                 return Err(Error::Cancelled);
             }
-            let mut bkey = [0u32; 5];
-            for (i, &c) in board.iter().enumerate() {
-                bkey[i] = t.card_key[c];
+            let nr = (nrun - r0).min(RB);
+            // per-runout tables, in parallel
+            let mut meta = vec![RunMeta::default(); nr];
+            {
+                let mut jobs: Vec<(&mut RunMeta, &mut [u16], &mut [u16])> = meta
+                    .iter_mut()
+                    .zip(nfh.chunks_mut(NRS))
+                    .zip(flh.chunks_mut(8192))
+                    .map(|((m, a), b)| (m, a, b))
+                    .collect();
+                par_each(&mut jobs, nt, &|j, (m, a, b)| {
+                    let (ra, rb) = runs[r0 + j];
+                    let mut bc = [0usize; 5];
+                    bc[..board.len()].copy_from_slice(board);
+                    let mut ex = 0u64;
+                    for (k, c) in (board.len()..).zip([ra, rb].into_iter().flatten()) {
+                        bc[k] = c;
+                        ex |= 1u64 << c;
+                    }
+                    m.exlo = ex as u32;
+                    m.exhi = (ex >> 32) as u32 | DEAD;
+                    m.fs = t.runout_tables(&bc, a, b);
+                });
             }
-            let mut excl = 0u64;
-            for (k, c) in (board.len()..).zip([ra, rb].into_iter().flatten()) {
-                bkey[k] = t.card_key[c];
-                excl |= 1u64 << c;
-            }
-            let bt10: [Combo; 10] = make_trips(&bkey);
+            let blk = Block { meta: &meta, nfh: &nfh, flh: &flh, pt: &pt, nv };
 
-            let alive_ref = alive.as_deref();
-            par_chunks(&mut ord, self.threads, &|base, out: &mut [u16]| {
-                vals_chunk(&hold[base..base + out.len()], out, alive_ref.map(|a| &a[base..base + out.len()]), excl, &bt10);
+            // pass A: histograms per slice
+            std::thread::scope(|sc| {
+                for (h, &(g0, g1)) in hists.iter_mut().zip(&slices) {
+                    let (gr, blk) = (&gr, &blk);
+                    sc.spawn(move || bt_hist(gr, blk, g0, g1, h));
+                }
             });
-
-            hist.iter_mut().for_each(|x| *x = 0);
-            let mut total = 0u64;
-            for &o in &ord {
-                if o != 0xFFFF {
-                    hist[o as usize] += 1;
-                    total += 1;
+            for j in 0..nr {
+                hist.iter_mut().for_each(|x| *x = 0);
+                for h in &hists {
+                    for (x, &y) in hist.iter_mut().zip(&h[j * nv..(j + 1) * nv]) {
+                        *x += y;
+                    }
+                }
+                let total: u64 = hist.iter().map(|&x| x as u64).sum();
+                let scale = if total > 0 { 100.0 / total as f64 } else { 0.0 };
+                let mut below = 0u32;
+                for (i, x) in pt[j * nv..(j + 1) * nv].iter_mut().enumerate() {
+                    *x = ((below as f64 + 0.5 * hist[i] as f64) * scale) as f32;
+                    below += hist[i];
                 }
             }
-            let mut cum = 0u32;
-            for i in 0..nvals {
-                below[i] = cum;
-                cum += hist[i];
-            }
-            let scale = if total > 0 { 100.0 / total as f64 } else { 0.0 };
-            let (ord_ref, hist_ref, below_ref) = (&ord, &hist, &below);
-            par_each(&mut acc, self.threads, &|h, a: &mut (f32, u16)| {
-                let o = ord_ref[h];
-                if o == 0xFFFF {
-                    return;
+            let blk = Block { meta: &meta, nfh: &nfh, flh: &flh, pt: &pt, nv };
+
+            // pass B: fold this block's percentiles into the sums
+            std::thread::scope(|sc| {
+                let (mut srest, mut crest): (&mut [f32], &mut [u16]) = (&mut sum, &mut cnt);
+                let mut at = 0usize;
+                for &(g0, g1) in &slices {
+                    let end = gstart[g1] as usize;
+                    let (s1, s2) = std::mem::take(&mut srest).split_at_mut(end - at);
+                    let (c1, c2) = std::mem::take(&mut crest).split_at_mut(end - at);
+                    srest = s2;
+                    crest = c2;
+                    at = end;
+                    let (gr, blk) = (&gr, &blk);
+                    sc.spawn(move || bt_acc(gr, blk, g0, g1, s1, c1));
                 }
-                let pct = (below_ref[o as usize] as f64 + 0.5 * hist_ref[o as usize] as f64) * scale;
-                a.0 += pct as f32;
-                a.1 += 1;
             });
-            progress(r as u32 + 1, nrun);
+            r0 += nr;
+            progress(r0 as u32, nrun as u32);
         }
 
-        // holdings that never scored are excluded (did not survive the filter)
-        let bs: Vec<(f32, u32)> = acc
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.1 > 0)
-            .map(|(h, a)| (a.0 / a.1 as f32, h as u32))
-            .collect();
+        // scores back to enumeration order (ties break by it); holdings that
+        // never scored (did not survive the filter) are left out
+        let mut sc = vec![-1f32; nh];
+        {
+            let scp = SyncPtr(sc.as_mut_ptr());
+            let (sum, cnt, sorig) = (&sum, &cnt, &sorig);
+            par_ranges(nh, nt, &|_, lo, hi| {
+                for p in lo..hi {
+                    if cnt[p] > 0 {
+                        // SAFETY: sorig is a permutation of 0..nh
+                        unsafe { scp.write(sorig[p] as usize, sum[p] / cnt[p] as f32) };
+                    }
+                }
+            });
+        }
+        drop((sum, cnt, shold, sorig));
+        let bs: Vec<(f32, u32)> = sc.iter().enumerate().filter(|(_, &x)| x >= 0.0).map(|(h, &x)| (x, h as u32)).collect();
         if bs.is_empty() {
             return Err(Error::Range);
         }
-        Ok(finish_ranking(&hold, bs))
+        Ok(finish_ranking(&hold, bs, nt))
     }
 }
 
-/// one runout's strength ordinal for a run of holdings (0xFFFF = skipped:
-/// filtered out by an ancestor, or uses a runout card)
-fn vals_chunk(hold: &[[u8; 5]], out: &mut [u16], alive: Option<&[bool]>, excl: u64, bt10: &[Combo; 10]) {
-    let t = tables();
-    for (i, (cd, o)) in hold.iter().zip(out.iter_mut()).enumerate() {
-        if let Some(al) = alive {
-            if !al[i] {
-                *o = 0xFFFF;
-                continue;
+/// runouts per block in board rankings
+const RB: usize = 64;
+/// high card-mask word flag: holding filtered out by an ancestor
+const DEAD: u32 = 0x8000_0000;
+/// max holdings sharing one rank multiset (4^5)
+const GMAX: usize = 1024;
+
+#[derive(Clone, Copy, Default)]
+struct RunMeta {
+    exlo: u32,
+    exhi: u32,
+    fs: i8,
+}
+
+struct Groups<'a> {
+    shold: &'a [[u8; 5]],
+    alive: Option<&'a [bool]>,
+    gstart: &'a [u32],
+    gkey: &'a [u16],
+}
+
+struct Block<'a> {
+    meta: &'a [RunMeta],
+    nfh: &'a [u16],
+    flh: &'a [u16],
+    pt: &'a [f32],
+    nv: usize,
+}
+
+/// one group's holdings, unpacked: card masks (dead flag in the high word),
+/// suited rank masks, and the holdings with two or more cards of each suit.
+/// Fixed-size arrays indexed `& (GMAX - 1)` keep the hot loops free of
+/// bounds checks.
+struct Unpacked {
+    n: usize,
+    mlo: Box<[u32; GMAX]>,
+    mhi: Box<[u32; GMAX]>,
+    sm: Box<[[u16; GMAX]; 4]>,
+    sub: Box<[[u16; GMAX]; 4]>,
+    nsub: [usize; 4],
+    tmp: Box<[f32; GMAX]>,
+}
+
+impl Unpacked {
+    fn new() -> Unpacked {
+        Unpacked {
+            n: 0,
+            mlo: Box::new([0; GMAX]),
+            mhi: Box::new([0; GMAX]),
+            sm: Box::new([[0; GMAX]; 4]),
+            sub: Box::new([[0; GMAX]; 4]),
+            nsub: [0; 4],
+            tmp: Box::new([0.0; GMAX]),
+        }
+    }
+
+    fn load(&mut self, gr: &Groups, g: usize) {
+        let (g0, g1) = (gr.gstart[g] as usize, gr.gstart[g + 1] as usize);
+        let hs = &gr.shold[g0..g1];
+        assert!(hs.len() <= GMAX);
+        self.n = hs.len();
+        let mut nsub = [0usize; 4];
+        for (i, cd) in hs.iter().enumerate() {
+            let i = i & (GMAX - 1);
+            // card mask, and the four suited rank masks packed 16 bits apiece
+            let (mut m, mut packed) = (0u64, 0u64);
+            for &c in cd {
+                m |= 1u64 << (c & 63);
+                packed |= 1u64 << ((c & 3) as u32 * 16 + (c >> 2) as u32);
+            }
+            let s4 = [packed as u16, (packed >> 16) as u16, (packed >> 32) as u16, (packed >> 48) as u16];
+            let dead = gr.alive.is_some_and(|a| !a[g0 + i]);
+            self.mlo[i] = m as u32;
+            self.mhi[i] = (m >> 32) as u32 | if dead { DEAD } else { 0 };
+            for s in 0..4 {
+                self.sm[s][i] = s4[s];
+                self.sub[s][nsub[s] & (GMAX - 1)] = i as u16;
+                nsub[s] += usize::from(s4[s] & s4[s].wrapping_sub(1) != 0);
             }
         }
-        let m = (1u64 << cd[0]) | (1u64 << cd[1]) | (1u64 << cd[2]) | (1u64 << cd[3]) | (1u64 << cd[4]);
-        *o = if m & excl != 0 { 0xFFFF } else { t.val_ord(t.best_val(&t.pairs(cd), bt10)) };
+        self.nsub = nsub;
+    }
+
+    #[inline(always)]
+    fn conflict(&self, i: usize, m: &RunMeta) -> bool {
+        let i = i & (GMAX - 1);
+        (self.mlo[i] & m.exlo) | (self.mhi[i] & m.exhi) != 0
     }
 }
 
-/// sort (score, holding) weakest first and build the lookup tables
-fn finish_ranking(hold: &[[u8; 5]], mut bs: Vec<(f32, u32)>) -> RankList {
+/// pass A over groups [g0, g1): ordinal histogram per runout of the block.
+/// A group's plain holdings (no conflict, no flush improvement) all share
+/// the group's non-flush ordinal and are counted in one go.
+fn bt_hist(gr: &Groups, blk: &Block, g0: usize, g1: usize, hist: &mut [u32]) {
+    let nv = blk.nv;
+    let nr = blk.meta.len();
+    hist[..nr * nv].iter_mut().for_each(|x| *x = 0);
+    let mut u = Unpacked::new();
+    for g in g0..g1 {
+        u.load(gr, g);
+        let key = gr.gkey[g] as usize;
+        for (j, m) in blk.meta.iter().enumerate() {
+            let v0 = blk.nfh[j * NRS + key];
+            let hj = &mut hist[j * nv..(j + 1) * nv];
+            let (xl, xh) = (m.exlo, m.exhi);
+            let nconf: u32 = u.mlo[..u.n].iter().zip(&u.mhi[..u.n]).map(|(&a, &b)| u32::from((a & xl) | (b & xh) != 0)).sum();
+            let mut plain = u.n as u32 - nconf;
+            if m.fs >= 0 {
+                let s = m.fs as usize;
+                let flh = &blk.flh[j * 8192..(j + 1) * 8192];
+                for &i in &u.sub[s][..u.nsub[s]] {
+                    let i = i as usize & (GMAX - 1);
+                    if u.conflict(i, m) {
+                        continue;
+                    }
+                    let f = flh[u.sm[s][i] as usize & 8191];
+                    if f > v0 {
+                        hj[f as usize] += 1;
+                        plain -= 1;
+                    }
+                }
+            }
+            hj[v0 as usize] += plain;
+        }
+    }
+}
+
+/// pass B over groups [g0, g1): add each holding's percentile on each
+/// runout of the block to its sum, in runout order (a conflicting runout
+/// adds +0.0, which leaves the sum unchanged)
+fn bt_acc(gr: &Groups, blk: &Block, g0: usize, g1: usize, sum: &mut [f32], cnt: &mut [u16]) {
+    let nv = blk.nv;
+    let base = gr.gstart[g0] as usize;
+    let mut u = Unpacked::new();
+    for g in g0..g1 {
+        u.load(gr, g);
+        let key = gr.gkey[g] as usize;
+        let off = gr.gstart[g] as usize - base;
+        let (sum, cnt) = (&mut sum[off..off + u.n], &mut cnt[off..off + u.n]);
+        for (j, m) in blk.meta.iter().enumerate() {
+            let v0 = blk.nfh[j * NRS + key];
+            let pt = &blk.pt[j * nv..(j + 1) * nv];
+            let p0 = pt[v0 as usize];
+            let (xl, xh) = (m.exlo, m.exhi);
+            let masks = u.mlo[..u.n].iter().zip(&u.mhi[..u.n]);
+            if m.fs < 0 {
+                for ((s, c), (&a, &b)) in sum.iter_mut().zip(cnt.iter_mut()).zip(masks) {
+                    let ok = (a & xl) | (b & xh) == 0;
+                    *s += if ok { p0 } else { 0.0 };
+                    *c += u16::from(ok);
+                }
+            } else {
+                for ((x, c), (&a, &b)) in u.tmp[..u.n].iter_mut().zip(cnt.iter_mut()).zip(masks) {
+                    let ok = (a & xl) | (b & xh) == 0;
+                    *x = if ok { p0 } else { 0.0 };
+                    *c += u16::from(ok);
+                }
+                let s = m.fs as usize;
+                let flh = &blk.flh[j * 8192..(j + 1) * 8192];
+                for &i in &u.sub[s][..u.nsub[s]] {
+                    let i = i as usize & (GMAX - 1);
+                    if u.conflict(i, m) {
+                        continue;
+                    }
+                    let f = flh[u.sm[s][i] as usize & 8191];
+                    if f > v0 {
+                        u.tmp[i] = pt[f as usize];
+                    }
+                }
+                for (s, &x) in sum.iter_mut().zip(&u.tmp[..u.n]) {
+                    *s += x;
+                }
+            }
+        }
+    }
+}
+
+/// River: no runouts, so a holding's score is the percentile of its made
+/// hand, which strictly increases with the hand ordinal; ordering by
+/// (score, enumeration index) is a stable counting sort by ordinal.
+fn river_ranking(board: &[usize], hold: &[[u8; 5]], alive: Option<&[bool]>, nt: usize) -> Result<RankList> {
     let t = tables();
-    bs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.cmp(&b.1)));
+    let nv = t.vals.len();
+    let mut nfh = vec![0u16; NRS];
+    let mut flh = vec![0u16; 8192];
+    let bc: [usize; 5] = board.try_into().map_err(|_| Error::Board)?;
+    let fs = t.runout_tables(&bc, &mut nfh, &mut flh);
+    let mut ord = vec![0u16; hold.len()];
+    par_each(&mut ord, nt, &|h, o: &mut u16| {
+        if alive.is_some_and(|a| !a[h]) {
+            *o = nv as u16;
+            return;
+        }
+        let cd = &hold[h];
+        let mut v = nfh[t.rs_index_of(cd)];
+        if fs >= 0 {
+            let m = cd.iter().filter(|&&c| (c & 3) as i8 == fs).fold(0usize, |m, &c| m | t.c_rbit[c as usize] as usize);
+            v = v.max(flh[m]);
+        }
+        *o = v;
+    });
+    let mut start = vec![0u32; nv + 2];
+    for &o in &ord {
+        start[o as usize + 1] += 1;
+    }
+    for i in 0..=nv {
+        start[i + 1] += start[i];
+    }
+    let n = start[nv] as usize; // holdings below the "excluded" slot
+    if n == 0 {
+        return Err(Error::Range);
+    }
+    let mut cards = vec![[0u8; 5]; n];
     let mut of_colex = vec![INVALID; NCOMBO];
-    let cards: Vec<[u8; 5]> = bs
-        .iter()
-        .enumerate()
-        .map(|(pos, &(_, h))| {
-            let cd = hold[h as usize];
-            of_colex[t.colex5(cd.map(|x| x as usize)) as usize] = pos as u32;
-            cd
-        })
-        .collect();
+    for (h, &o) in ord.iter().enumerate() {
+        if o as usize == nv {
+            continue;
+        }
+        let p = start[o as usize] as usize;
+        start[o as usize] += 1;
+        cards[p] = hold[h];
+        of_colex[t.colex5(hold[h].map(|x| x as usize)) as usize] = p as u32;
+    }
+    Ok(RankList { cards, of_colex })
+}
+
+/// Sort (score, holding) ascending, for input already in ascending holding
+/// order. The scores are non-negative floats, whose bit patterns order like
+/// the values, so a stable LSD radix sort on them gives exactly that order.
+fn radix_sort_scores(bs: &mut Vec<(f32, u32)>, nt: usize) {
+    let n = bs.len();
+    if n < 2 {
+        return;
+    }
+    let nt = nt.clamp(1, 64).min(n / 65536 + 1);
+    let mut tmp = vec![(0f32, 0u32); n];
+    let mut keys = vec![0u16; n];
+    for pass in 0..3 {
+        let sh = 11 * pass;
+        {
+            let src = &*bs;
+            par_each(&mut keys, nt, &|i, k: &mut u16| *k = (src[i].0.to_bits() >> sh & 2047) as u16);
+        }
+        let (src, dp) = (&*bs, SyncPtr(tmp.as_mut_ptr()));
+        // SAFETY: the counting sort hands every element a distinct position < n
+        par_counting_sort(&keys, 2048, nt, &|i, p| unsafe { dp.write(p, src[i]) });
+        std::mem::swap(bs, &mut tmp);
+    }
+}
+
+/// sort (score, holding) weakest first and build the lookup tables;
+/// `bs` must be in ascending holding order
+fn finish_ranking(hold: &[[u8; 5]], mut bs: Vec<(f32, u32)>, nt: usize) -> RankList {
+    let t = tables();
+    radix_sort_scores(&mut bs, nt);
+    let mut cards = vec![[0u8; 5]; bs.len()];
+    par_each(&mut cards, nt, &|pos, c: &mut [u8; 5]| *c = hold[bs[pos].1 as usize]);
+    let mut of_colex = vec![INVALID; NCOMBO];
+    let op = SyncPtr(of_colex.as_mut_ptr());
+    let cards_ref = &cards;
+    par_ranges(cards.len(), nt, &|_, lo, hi| {
+        for pos in lo..hi {
+            // SAFETY: distinct holdings have distinct colex indices < NCOMBO
+            unsafe { op.write(t.colex5(cards_ref[pos].map(|x| x as usize)) as usize, pos as u32) };
+        }
+    });
     RankList { cards, of_colex }
 }
 
@@ -781,7 +1158,8 @@ fn for_each_combo_of(deck: &[usize], mut f: impl FnMut([usize; 5])) {
 /// heads-up equity of hand vs one random hand, random board
 fn gen_eq_vs_random(hand: &[u8; 5], trials: u32, rng: &mut Rng) -> f64 {
     let t = tables();
-    let hp = t.pairs(hand);
+    let hh = t.ohand(hand);
+    let pt = (trials >= 20_000).then(|| t.ptab(&hh));
     let used = hand.iter().fold(0u64, |m, &c| m | 1u64 << c);
     let mut deck = [0usize; 47];
     let mut nd = 0;
@@ -797,15 +1175,13 @@ fn gen_eq_vs_random(hand: &[u8; 5], trials: u32, rng: &mut Rng) -> f64 {
             let j = i + rng.below((47 - i) as u32) as usize;
             deck.swap(i, j);
         }
-        let mut ok = [0u32; 5];
-        let mut bk = [0u32; 5];
-        for i in 0..5 {
-            ok[i] = t.card_key[deck[i]];
-            bk[i] = t.card_key[deck[5 + i]];
-        }
-        let op = eval::make_pairs(&ok);
-        let bt = make_trips(&bk);
-        let (a, b) = (t.best_val(&hp, &bt), t.best_val(&op, &bt));
+        let oh: OHand = t.ohand::<usize>(deck[..5].try_into().unwrap());
+        let bv = t.bview(deck[5..10].try_into().unwrap());
+        let a = match &pt {
+            Some(p) => p.eval(&bv),
+            None => t.ohand_eval(&hh, &bv),
+        };
+        let b = t.ohand_eval(&oh, &bv);
         sum += if a > b { 1.0 } else if a == b { 0.5 } else { 0.0 };
     }
     sum / trials as f64

@@ -3,10 +3,14 @@
 //!
 //! The work split, per-thread seeds and sampling order are the same as in
 //! the C engine, so a seeded run returns bit-identical numbers.
+//!
+//! Pot shares are accumulated as integers: single board in units of 1/60
+//! pot (1/cnt for cnt <= 6 is a whole number of units), double board in
+//! units of 1/120. Sums are exact and independent of the thread split.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::eval::{choose64, make_pairs, make_trips, tables, Combo, NCAT};
+use crate::eval::{choose64, tables, BView, OHand, PTab, NCAT};
 use crate::rng::{splitmix64, Rng};
 use crate::{take_card, Engine, Error, Result, MAX_PLAYERS};
 
@@ -48,14 +52,21 @@ enum PType {
     Range,
 }
 
+const SHARE_U1: u64 = 60;
+const SHARE_U2: u64 = 120;
+const SHARE_OF: [u64; MAX_PLAYERS + 1] = [0, 60, 30, 20, 15, 12, 10];
+/// evaluate this many boards or more before a fixed hand gets a PTab
+const PTAB_MIN_BOARDS: u64 = 20_000;
+
 struct Setup<'a> {
     np: usize,
     nboard: usize,
-    bkey: [u32; 5],
+    bcard: [usize; 5],
     db: bool,
     nboard2: usize,
-    bkey2: [u32; 5],
-    ppairs: [[Combo; 10]; MAX_PLAYERS],
+    bcard2: [usize; 5],
+    oh: [OHand; MAX_PLAYERS],
+    pt: [Option<&'a PTab>; MAX_PLAYERS],
     ptype: [PType; MAX_PLAYERS],
     rlo: [u32; MAX_PLAYERS],
     rhi: [u32; MAX_PLAYERS],
@@ -69,8 +80,8 @@ struct Setup<'a> {
 #[derive(Clone)]
 struct Acc {
     trials: u64,
-    sum: [f64; MAX_PLAYERS],
-    sum2: [f64; MAX_PLAYERS],
+    sum: [u64; MAX_PLAYERS],
+    sum2: [u64; MAX_PLAYERS],
     nwin: [u64; MAX_PLAYERS],
     ntie: [u64; MAX_PLAYERS],
     ht: [[u64; NCAT]; MAX_PLAYERS],
@@ -83,8 +94,8 @@ impl Acc {
     fn new(trials: u64) -> Acc {
         Acc {
             trials,
-            sum: [0.0; MAX_PLAYERS],
-            sum2: [0.0; MAX_PLAYERS],
+            sum: [0; MAX_PLAYERS],
+            sum2: [0; MAX_PLAYERS],
             nwin: [0; MAX_PLAYERS],
             ntie: [0; MAX_PLAYERS],
             ht: [[0; NCAT]; MAX_PLAYERS],
@@ -95,31 +106,47 @@ impl Acc {
     }
 }
 
+#[inline(always)]
+fn prefetch(p: &[u8; 5]) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        // SAFETY: a prefetch is a hint; it never faults, and p is a valid reference
+        std::arch::x86_64::_mm_prefetch(p.as_ptr() as *const i8, std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
+}
+
 impl Setup<'_> {
-    #[inline]
-    fn hand<'b>(&'b self, p: usize, rp: &'b [[Combo; 10]; MAX_PLAYERS]) -> &'b [Combo; 10] {
-        if self.ptype[p] == PType::Fixed { &self.ppairs[p] } else { &rp[p] }
+    #[inline(always)]
+    fn eval(&self, p: usize, rh: &[OHand; MAX_PLAYERS], v: &BView) -> u16 {
+        if let Some(pt) = self.pt[p] {
+            return pt.eval(v);
+        }
+        let t = tables();
+        t.ohand_eval(if self.ptype[p] == PType::Fixed { &self.oh[p] } else { &rh[p] }, v)
     }
 
-    fn score(&self, bkey: &[u32; 5], rp: &[[Combo; 10]; MAX_PLAYERS], w: &mut Acc) {
+    #[inline(always)]
+    fn score(&self, bc: &[usize; 5], rh: &[OHand; MAX_PLAYERS], w: &mut Acc) {
         let t = tables();
-        let bt = make_trips(bkey);
-        let mut bv = [0u32; MAX_PLAYERS];
-        let (mut best, mut cnt) = (0u32, 0u32);
+        let v = t.bview(bc);
+        let mut x = [0u16; MAX_PLAYERS];
+        let (mut best, mut cnt) = (0u16, 0usize);
         for p in 0..self.np {
-            let v = t.best_val(self.hand(p, rp), &bt);
-            bv[p] = v;
-            w.ht[p][(v >> 24) as usize] += 1;
-            if v > best {
-                best = v;
+            let y = self.eval(p, rh, &v);
+            x[p] = y;
+            w.ht[p][t.ord_cat[y as usize] as usize] += 1;
+            if p == 0 || y > best {
+                best = y;
                 cnt = 1;
-            } else if v == best {
+            } else if y == best {
                 cnt += 1;
             }
         }
-        let share = 1.0 / cnt as f64;
+        let share = SHARE_OF[cnt];
         for p in 0..self.np {
-            if bv[p] == best {
+            if x[p] == best {
                 w.sum[p] += share;
                 w.sum2[p] += share * share;
                 if cnt == 1 { w.nwin[p] += 1 } else { w.ntie[p] += 1 }
@@ -128,44 +155,45 @@ impl Setup<'_> {
     }
 
     /// double board: each board pays half the pot to its best hand(s)
-    fn score_db(&self, bka: &[u32; 5], bkb: &[u32; 5], rp: &[[Combo; 10]; MAX_PLAYERS], w: &mut Acc) {
+    #[inline(always)]
+    fn score_db(&self, ba: &[usize; 5], bb: &[usize; 5], rh: &[OHand; MAX_PLAYERS], w: &mut Acc) {
         let t = tables();
-        let (bta, btb) = (make_trips(bka), make_trips(bkb));
-        let mut va = [0u32; MAX_PLAYERS];
-        let mut vb = [0u32; MAX_PLAYERS];
-        let (mut besta, mut bestb, mut ca, mut cb) = (0u32, 0u32, 0u32, 0u32);
+        let (wa, wb) = (t.bview(ba), t.bview(bb));
+        let mut xa = [0u16; MAX_PLAYERS];
+        let mut xb = [0u16; MAX_PLAYERS];
+        let (mut besta, mut bestb, mut ca, mut cb) = (0u16, 0u16, 0usize, 0usize);
         for p in 0..self.np {
-            let hp = self.hand(p, rp);
-            va[p] = t.best_val(hp, &bta);
-            vb[p] = t.best_val(hp, &btb);
-            w.ht[p][(va[p] >> 24) as usize] += 1;
-            w.ht_b[p][(vb[p] >> 24) as usize] += 1;
-            if va[p] > besta {
-                besta = va[p];
+            let (a, b) = (self.eval(p, rh, &wa), self.eval(p, rh, &wb));
+            xa[p] = a;
+            xb[p] = b;
+            w.ht[p][t.ord_cat[a as usize] as usize] += 1;
+            w.ht_b[p][t.ord_cat[b as usize] as usize] += 1;
+            if p == 0 || a > besta {
+                besta = a;
                 ca = 1;
-            } else if va[p] == besta {
+            } else if a == besta {
                 ca += 1;
             }
-            if vb[p] > bestb {
-                bestb = vb[p];
+            if p == 0 || b > bestb {
+                bestb = b;
                 cb = 1;
-            } else if vb[p] == bestb {
+            } else if b == bestb {
                 cb += 1;
             }
         }
         for p in 0..self.np {
-            let (ina, inb) = (va[p] == besta, vb[p] == bestb);
+            let (ina, inb) = (xa[p] == besta, xb[p] == bestb);
             if !ina && !inb {
                 continue;
             }
-            let share = (if ina { 0.5 / ca as f64 } else { 0.0 }) + (if inb { 0.5 / cb as f64 } else { 0.0 });
+            let share = (if ina { SHARE_OF[ca] } else { 0 }) + (if inb { SHARE_OF[cb] } else { 0 });
             w.sum[p] += share;
             w.sum2[p] += share * share;
             if ina && inb && ca == 1 && cb == 1 { w.nwin[p] += 1 } else { w.ntie[p] += 1 }
         }
     }
 
-    fn run_mc(&self, w: &mut Acc, seed: u64, cancel: &std::sync::atomic::AtomicBool) {
+    fn run_mc(&self, w: &mut Acc, seed: u64, cancel: &AtomicBool) {
         let t = tables();
         let mut rng = Rng::new(seed);
         let mut deck = self.avail.clone();
@@ -173,9 +201,10 @@ impl Setup<'_> {
         let need = 5 - self.nboard;
         let need2 = if self.db { 5 - self.nboard2 } else { 0 };
         let ndraw = need + need2 + 5 * self.nrand;
-        let mut bkey = self.bkey;
-        let mut bkey2 = self.bkey2;
-        let mut rp = [[Combo::default(); 10]; MAX_PLAYERS];
+        let mut bc = self.bcard;
+        let mut bc2 = self.bcard2;
+        let mut rh = [OHand::default(); MAX_PLAYERS];
+        let ranged: Vec<usize> = (0..self.np).filter(|&p| self.ptype[p] == PType::Range).collect();
 
         for tr in 0..w.trials {
             if tr & 4095 == 0 && cancel.load(Ordering::Relaxed) {
@@ -188,31 +217,21 @@ impl Setup<'_> {
                     let j = i + rng.below((n - i) as u32) as usize;
                     deck.swap(i, j);
                 }
-                for i in 0..need {
-                    bkey[self.nboard + i] = t.card_key[deck[i]];
-                }
-                for i in 0..need2 {
-                    bkey2[self.nboard2 + i] = t.card_key[deck[need + i]];
-                }
+                bc[self.nboard..self.nboard + need].copy_from_slice(&deck[..need]);
+                bc2[self.nboard2..self.nboard2 + need2].copy_from_slice(&deck[need..need + need2]);
                 let mut di = need + need2;
                 for p in 0..self.np {
                     if self.ptype[p] == PType::Random {
-                        let mut hk = [0u32; 5];
-                        for k in &mut hk {
-                            *k = t.card_key[deck[di]];
-                            di += 1;
-                        }
-                        rp[p] = make_pairs(&hk);
+                        let hc: [usize; 5] = deck[di..di + 5].try_into().unwrap();
+                        rh[p] = t.ohand(&hc);
+                        di += 5;
                     }
                 }
             } else {
                 // range players: rejection-sample a combo from the table
                 // slice, then fill boards and random hands by rejection
                 let mut used = self.base_used;
-                for p in 0..self.np {
-                    if self.ptype[p] != PType::Range {
-                        continue;
-                    }
+                for &p in &ranged {
                     let span = self.rhi[p] - self.rlo[p];
                     let mut tries = 0;
                     loop {
@@ -221,7 +240,7 @@ impl Setup<'_> {
                         let m = cd.iter().fold(0u64, |m, &c| m | 1u64 << c);
                         if m & used == 0 {
                             used |= m;
-                            rp[p] = t.pairs(cd);
+                            rh[p] = t.ohand(cd);
                             break;
                         }
                         tries += 1;
@@ -239,102 +258,213 @@ impl Setup<'_> {
                     }
                 };
                 for i in 0..need {
-                    bkey[self.nboard + i] = t.card_key[draw(&mut rng, &mut used)];
+                    bc[self.nboard + i] = draw(&mut rng, &mut used);
                 }
                 for i in 0..need2 {
-                    bkey2[self.nboard2 + i] = t.card_key[draw(&mut rng, &mut used)];
+                    bc2[self.nboard2 + i] = draw(&mut rng, &mut used);
                 }
                 for p in 0..self.np {
                     if self.ptype[p] != PType::Random {
                         continue;
                     }
-                    let mut hk = [0u32; 5];
-                    for k in &mut hk {
-                        *k = t.card_key[draw(&mut rng, &mut used)];
+                    let mut hc = [0usize; 5];
+                    for c in &mut hc {
+                        *c = draw(&mut rng, &mut used);
                     }
-                    rp[p] = make_pairs(&hk);
+                    rh[p] = t.ohand(&hc);
+                }
+                // the rank tables are large and sampled at random: guess the
+                // next trial's picks (first draw each, assuming no rejection)
+                // from a copy of the generator and start fetching them now
+                let mut pk = rng.clone();
+                for &p in &ranged {
+                    let ix = self.rlo[p] + pk.below(self.rhi[p] - self.rlo[p]);
+                    prefetch(&self.rtab[p][ix as usize]);
                 }
             }
             if self.db {
-                self.score_db(&bkey, &bkey2, &rp, w);
+                self.score_db(&bc, &bc2, &rh, w);
             } else {
-                self.score(&bkey, &rp, w);
+                self.score(&bc, &rh, w);
             }
         }
     }
 
-    fn run_exact(&self, w: &mut Acc, cancel: &std::sync::atomic::AtomicBool) {
-        let t = tables();
+    /// exact: score runouts [e0, e1) in lexicographic order
+    fn run_exact(&self, w: &mut Acc, e0: u64, e1: u64, cancel: &AtomicBool) {
         let k = 5 - self.nboard;
         let n = self.avail.len();
-        let mut bkey = self.bkey;
-        let dummy = [[Combo::default(); 10]; MAX_PLAYERS];
-        if k == 0 {
-            self.score(&bkey, &dummy, w);
-            w.trials = 1;
+        w.trials = 0;
+        if e1 <= e0 {
             return;
         }
-        let mut idx: Vec<usize> = (0..k).collect();
-        let mut count = 0u64;
-        loop {
-            if count & 4095 == 0 && cancel.load(Ordering::Relaxed) {
+        if self.nboard == 0 && (0..self.np).all(|p| self.pt[p].is_some()) {
+            return self.run_exact_preflop(w, e0, e1, cancel);
+        }
+        let mut bc = self.bcard;
+        let rh = [OHand::default(); MAX_PLAYERS];
+        let mut idx = [0usize; 5];
+        comb_unrank(e0, k, n, &mut idx);
+        for e in e0..e1 {
+            if (e - e0) & 4095 == 0 && cancel.load(Ordering::Relaxed) {
                 w.cancelled = true;
                 return;
             }
             for i in 0..k {
-                bkey[self.nboard + i] = t.card_key[self.avail[idx[i]]];
+                bc[self.nboard + i] = self.avail[idx[i]];
             }
-            self.score(&bkey, &dummy, w);
-            count += 1;
-            if !comb_next(&mut idx, n) {
-                break;
-            }
+            self.score(&bc, &rh, w);
+            comb_next(&mut idx[..k], n);
         }
-        w.trials = count;
+        w.trials = e1 - e0;
     }
 
-    fn run_exact_db(&self, w: &mut Acc, cancel: &std::sync::atomic::AtomicBool) {
+    /// exact, no known board cards, every hand with a PTab: the deck is in
+    /// card order, so each board's ranks come out sorted and its rank
+    /// multiset index, suit counts and suit masks are kept as prefix sums
+    /// over the 5 positions, updated from the first position that changed
+    fn run_exact_preflop(&self, w: &mut Acc, e0: u64, e1: u64, cancel: &AtomicBool) {
         let t = tables();
-        let (k1, k2, n) = (5 - self.nboard, 5 - self.nboard2, self.avail.len());
-        let mut bka = self.bkey;
-        let mut bkb = self.bkey2;
-        let dummy = [[Combo::default(); 10]; MAX_PLAYERS];
-        let mut count = 0u64;
-        let mut i1: Vec<usize> = (0..k1).collect();
-        loop {
-            if cancel.load(Ordering::Relaxed) {
+        let n = self.avail.len();
+        let np = self.np;
+        let pts: Vec<&PTab> = (0..np).map(|p| self.pt[p].unwrap()).collect();
+        let mut idx = [0usize; 5];
+        let mut pp = [0u32; 6];
+        let mut ss = [0u32; 6];
+        let mut mm = [0u64; 6];
+        comb_unrank(e0, 5, n, &mut idx);
+        let mut from = 0;
+        for e in e0..e1 {
+            if (e - e0) & 65535 == 0 && cancel.load(Ordering::Relaxed) {
                 w.cancelled = true;
                 return;
             }
-            for i in 0..k1 {
-                bka[self.nboard + i] = t.card_key[self.avail[i1[i]]];
+            for i in from..5 {
+                let c = self.avail[idx[i]];
+                pp[i + 1] = pp[i] + t.rs_colex[i][c >> 2] as u32;
+                ss[i + 1] = ss[i] + t.c_snib[c];
+                mm[i + 1] = mm[i] | (t.c_rbit[c] as u64) << (16 * (c & 3));
             }
-            // remaining deck for board B
-            let mut rem = Vec::with_capacity(n);
-            let mut s = 0;
-            for i in 0..n {
-                if s < k1 && i1[s] == i {
-                    s += 1;
-                    continue;
+            let bi = pp[5] as usize;
+            let f = (ss[5] + 0x5555) & 0x8888;
+            let (fs, fi) = if f != 0 {
+                let s = (f.trailing_zeros() / 4) as usize;
+                (s as i8, t.fm_idx[((mm[5] >> (16 * s)) & 0x1FFF) as usize] as usize)
+            } else {
+                (-1, 0)
+            };
+            let mut x = [0u16; MAX_PLAYERS];
+            let (mut best, mut cnt) = (0u16, 0usize);
+            for p in 0..np {
+                let mut y = pts[p].nf_at(bi);
+                if fs >= 0 {
+                    y = y.max(pts[p].fl_at(fs as usize, fi));
                 }
-                rem.push(self.avail[i]);
+                x[p] = y;
+                w.ht[p][t.ord_cat[y as usize] as usize] += 1;
+                if p == 0 || y > best {
+                    best = y;
+                    cnt = 1;
+                } else if y == best {
+                    cnt += 1;
+                }
             }
-            let mut i2: Vec<usize> = (0..k2).collect();
-            loop {
-                for i in 0..k2 {
-                    bkb[self.nboard2 + i] = t.card_key[rem[i2[i]]];
-                }
-                self.score_db(&bka, &bkb, &dummy, w);
-                count += 1;
-                if !(k2 > 0 && comb_next(&mut i2, rem.len())) {
-                    break;
+            let share = SHARE_OF[cnt];
+            for p in 0..np {
+                if x[p] == best {
+                    w.sum[p] += share;
+                    w.sum2[p] += share * share;
+                    if cnt == 1 { w.nwin[p] += 1 } else { w.ntie[p] += 1 }
                 }
             }
-            if !(k1 > 0 && comb_next(&mut i1, n)) {
+            // advance; `from` = first position that changed
+            let mut i = 4isize;
+            while i >= 0 && idx[i as usize] == n - 5 + i as usize {
+                i -= 1;
+            }
+            if i < 0 {
                 break;
             }
+            let i = i as usize;
+            idx[i] += 1;
+            for j in i + 1..5 {
+                idx[j] = idx[j - 1] + 1;
+            }
+            from = i;
         }
-        w.trials = count;
+        w.trials = e1 - e0;
+    }
+
+    /// exact double board over flat ranks [e0, e1): e = boardA * nB + boardB,
+    /// board B drawn from the cards board A leaves
+    fn run_exact_db(&self, w: &mut Acc, e0: u64, e1: u64, cancel: &AtomicBool) {
+        let (k1, k2, n) = (5 - self.nboard, 5 - self.nboard2, self.avail.len());
+        w.trials = 0;
+        if e1 <= e0 {
+            return;
+        }
+        let mut ba = self.bcard;
+        let mut bb = self.bcard2;
+        let rh = [OHand::default(); MAX_PLAYERS];
+        let nb = choose64((n - k1) as i64, k2 as i64);
+        let mut i1 = [0usize; 5];
+        let mut i2 = [0usize; 5];
+        comb_unrank(e0 / nb, k1, n, &mut i1);
+        comb_unrank(e0 % nb, k2, n - k1, &mut i2);
+        let mut rem = [0usize; 52];
+        let mut nr = 0;
+        let mut fresh = true;
+        for e in e0..e1 {
+            if (e - e0) & 4095 == 0 && cancel.load(Ordering::Relaxed) {
+                w.cancelled = true;
+                return;
+            }
+            if fresh {
+                for i in 0..k1 {
+                    ba[self.nboard + i] = self.avail[i1[i]];
+                }
+                nr = 0;
+                let mut s = 0;
+                for i in 0..n {
+                    if s < k1 && i1[s] == i {
+                        s += 1;
+                        continue;
+                    }
+                    rem[nr] = self.avail[i];
+                    nr += 1;
+                }
+                fresh = false;
+            }
+            for i in 0..k2 {
+                bb[self.nboard2 + i] = rem[i2[i]];
+            }
+            self.score_db(&ba, &bb, &rh, w);
+            if !comb_next(&mut i2[..k2], nr) {
+                for (i, x) in i2[..k2].iter_mut().enumerate() {
+                    *x = i;
+                }
+                comb_next(&mut i1[..k1], n);
+                fresh = true;
+            }
+        }
+        w.trials = e1 - e0;
+    }
+}
+
+/// idx <- the rank-th (0-based) k-combination of [0, n) in lexicographic order
+fn comb_unrank(mut rank: u64, k: usize, n: usize, idx: &mut [usize; 5]) {
+    let mut x = 0usize;
+    for i in 0..k {
+        loop {
+            let c = choose64((n - 1 - x) as i64, (k - 1 - i) as i64);
+            if rank < c {
+                break;
+            }
+            rank -= c;
+            x += 1;
+        }
+        idx[i] = x;
+        x += 1;
     }
 }
 
@@ -386,19 +516,17 @@ impl Engine {
 
         let mut used = 0u64;
         let mut ptype = [PType::Random; MAX_PLAYERS];
-        let mut ppairs = [[Combo::default(); 10]; MAX_PLAYERS];
+        let mut oh = [OHand::default(); MAX_PLAYERS];
         let mut band = [(0f64, 0f64); MAX_PLAYERS];
         let (mut nrand, mut nrange) = (0, 0);
         for (p, pl) in players.iter().enumerate() {
             match pl {
                 Player::Fixed(c) => {
                     ptype[p] = PType::Fixed;
-                    let mut hk = [0u32; 5];
-                    for i in 0..5 {
-                        take_card(c[i], &mut used)?;
-                        hk[i] = t.card_key[c[i]];
+                    for &x in c {
+                        take_card(x, &mut used)?;
                     }
-                    ppairs[p] = make_pairs(&hk);
+                    oh[p] = t.ohand(c);
                 }
                 Player::Random => {
                     ptype[p] = PType::Random;
@@ -415,15 +543,15 @@ impl Engine {
                 }
             }
         }
-        let mut bkey = [0u32; 5];
+        let mut bcard = [0usize; 5];
         for (i, &c) in board.iter().enumerate() {
             take_card(c, &mut used)?;
-            bkey[i] = t.card_key[c];
+            bcard[i] = c;
         }
-        let mut bkey2 = [0u32; 5];
+        let mut bcard2 = [0usize; 5];
         for (i, &c) in board2.iter().enumerate() {
             take_card(c, &mut used)?;
-            bkey2[i] = t.card_key[c];
+            bcard2[i] = c;
         }
         for &c in dead {
             take_card(c, &mut used)?;
@@ -506,14 +634,31 @@ impl Engine {
         if avail.len() < need + need2 + 5 * (nrand + nrange) {
             return Err(Error::Deck);
         }
+        let combos = choose64(avail.len() as i64, need as i64) * choose64((avail.len() - need) as i64, need2 as i64);
+        let exact = nrand == 0 && nrange == 0 && combos > 0 && combos <= max_enum;
+        if !exact && trials == 0 {
+            return Err(Error::Trials);
+        }
+
+        // fixed hands scored against many boards get their own tables
+        let nboards = (if exact { combos } else { trials }) * if db { 2 } else { 1 };
+        let ptabs: Vec<Option<PTab>> = (0..np)
+            .map(|p| (ptype[p] == PType::Fixed && nboards >= PTAB_MIN_BOARDS).then(|| t.ptab(&oh[p])))
+            .collect();
+        let mut pt: [Option<&PTab>; MAX_PLAYERS] = [None; MAX_PLAYERS];
+        for p in 0..np {
+            pt[p] = ptabs[p].as_ref();
+        }
+
         let st = Setup {
             np,
             nboard: board.len(),
-            bkey,
+            bcard,
             db,
             nboard2: if db { board2.len() } else { 0 },
-            bkey2,
-            ppairs,
+            bcard2,
+            oh,
+            pt,
             ptype,
             rlo,
             rhi,
@@ -525,58 +670,58 @@ impl Engine {
         };
         let cancel = &*self.cancel;
 
-        let combos = choose64(st.avail.len() as i64, need as i64) * choose64((st.avail.len() - need) as i64, need2 as i64);
-        if nrand == 0 && nrange == 0 && combos > 0 && combos <= max_enum {
-            let mut w = Acc::new(0);
-            if db { st.run_exact_db(&mut w, cancel) } else { st.run_exact(&mut w, cancel) }
-            if w.cancelled {
-                return Err(Error::Cancelled);
-            }
-            let n = w.trials as f64;
-            return Ok(EquityResult {
-                equity: (0..np).map(|p| w.sum[p] / n).collect(),
-                win: (0..np).map(|p| w.nwin[p] as f64 / n).collect(),
-                tie: (0..np).map(|p| w.ntie[p] as f64 / n).collect(),
-                ci95: vec![0.0; np],
-                samples: w.trials,
-                exact: true,
-                hand_type: (0..np).map(|p| w.ht[p].map(|c| c as f64 / n)).collect(),
-                hand_type_b: (0..np).map(|p| if db { w.ht_b[p].map(|c| c as f64 / n) } else { [0.0; NCAT] }).collect(),
-            });
+        let units = if exact { combos } else { trials };
+        let mut nt = self.threads.clamp(1, 64) as u64;
+        if exact {
+            // below ~16k runouts per thread, spawning costs more than it saves
+            nt = nt.min((combos / 16384).max(1));
         }
-
-        if trials == 0 {
-            return Err(Error::Trials);
-        }
-        let nt = (self.threads.clamp(1, 64) as u64).min(trials) as usize;
-        let per = trials / nt as u64;
-        let rem = trials % nt as u64;
-        let mut ws: Vec<(Acc, u64)> = (0..nt)
-            .map(|i| {
+        let nt = nt.min(units) as usize;
+        let per = units / nt as u64;
+        let rem = units % nt as u64;
+        // (accumulator, MC seed or exact range start, exact range end)
+        let mut ws: Vec<(Acc, u64, u64)> = Vec::with_capacity(nt);
+        let mut at = 0u64;
+        for i in 0..nt {
+            if exact {
+                let len = per + u64::from((i as u64) < rem);
+                ws.push((Acc::new(0), at, at + len));
+                at += len;
+            } else {
                 let mut s = seed.wrapping_add(i as u64);
-                (Acc::new(per + if i == 0 { rem } else { 0 }), splitmix64(&mut s))
-            })
-            .collect();
+                ws.push((Acc::new(per + if i == 0 { rem } else { 0 }), splitmix64(&mut s), 0));
+            }
+        }
         let st_ref = &st;
+        let work = move |w: &mut Acc, a: u64, b: u64| {
+            if !exact {
+                st_ref.run_mc(w, a, cancel)
+            } else if db {
+                st_ref.run_exact_db(w, a, b, cancel)
+            } else {
+                st_ref.run_exact(w, a, b, cancel)
+            }
+        };
         if nt == 1 {
-            let (w, s) = &mut ws[0];
-            st.run_mc(w, *s, cancel);
+            let (w, a, b) = &mut ws[0];
+            work(w, *a, *b);
         } else {
             std::thread::scope(|sc| {
-                for (w, s) in ws.iter_mut() {
-                    sc.spawn(move || st_ref.run_mc(w, *s, cancel));
+                for (w, a, b) in ws.iter_mut() {
+                    let (a, b) = (*a, *b);
+                    sc.spawn(move || work(w, a, b));
                 }
             });
         }
-        if ws.iter().any(|(w, _)| w.cancelled) {
+        if ws.iter().any(|(w, _, _)| w.cancelled) {
             return Err(Error::Cancelled);
         }
-        if ws.iter().any(|(w, _)| w.failed) {
+        if ws.iter().any(|(w, _, _)| w.failed) {
             return Err(Error::Range);
         }
 
         let mut tot = Acc::new(0);
-        for (w, _) in &ws {
+        for (w, _, _) in &ws {
             tot.trials += w.trials;
             for p in 0..np {
                 tot.sum[p] += w.sum[p];
@@ -590,14 +735,15 @@ impl Engine {
             }
         }
         let n = tot.trials as f64;
-        let mut out = EquityResult { samples: tot.trials, exact: false, ..Default::default() };
+        let u = if db { SHARE_U2 } else { SHARE_U1 } as f64;
+        let mut out = EquityResult { samples: tot.trials, exact, ..Default::default() };
         for p in 0..np {
-            let eq = tot.sum[p] / n;
-            let var = (tot.sum2[p] / n - eq * eq).max(0.0);
+            let eq = tot.sum[p] as f64 / (u * n);
+            let var = (tot.sum2[p] as f64 / (u * u * n) - eq * eq).max(0.0);
             out.equity.push(eq);
             out.win.push(tot.nwin[p] as f64 / n);
             out.tie.push(tot.ntie[p] as f64 / n);
-            out.ci95.push(1.96 * (var / n).sqrt());
+            out.ci95.push(if exact { 0.0 } else { 1.96 * (var / n).sqrt() });
             out.hand_type.push(tot.ht[p].map(|c| c as f64 / n));
             out.hand_type_b.push(if db { tot.ht_b[p].map(|c| c as f64 / n) } else { [0.0; NCAT] });
         }
