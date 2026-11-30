@@ -44,15 +44,36 @@ cargo run --release -p plo5-native
 
 On Linux you also need the usual desktop libraries (most desktops have
 them): `libxkbcommon-x11`, `libfontconfig`, and OpenGL. If the window stays
-blank on an old GPU or a remote desktop, use the software renderer:
+blank on an old GPU or a remote desktop, force the software renderer:
 
 ```bash
 SLINT_BACKEND=winit-software cargo run --release -p plo5-native
 ```
 
-On Windows the same command builds `plo5-equity-lab-native.exe` in
-`target\release\`. It is a single self-contained file (fonts are
-embedded) that you can copy anywhere.
+### On Windows
+
+Run `build-native.bat` from the repository root. It builds the app and
+puts it in `dist\PLO5 Equity Lab.exe`: a single self-contained file
+(fonts and the engine are built in) that you can copy anywhere and
+double-click. You need [Rust](https://rustup.rs) with its default MSVC
+toolchain and the Visual Studio Build Tools ("Desktop development with
+C++"), which the Rust installer offers to set up.
+
+It is a regular Windows program:
+
+- no console window; the app's icon in Explorer, the taskbar and Alt-Tab;
+  version details in the file's Properties;
+- an application manifest: sharp text and graphics at any display scaling,
+  including when the window moves between monitors with different
+  scaling; current-style file dialogs; UTF-8 file names; long paths;
+- errors at start-up and crashes are reported in a message box rather
+  than the window just not appearing.
+
+The window is drawn with the GPU (OpenGL). If that fails, as it can over
+Remote Desktop, in some virtual machines or with old graphics drivers, the
+app switches to Slint's software renderer by itself and stays on it
+(recorded in `renderer.txt` in its data folder; delete that file to try
+the GPU again).
 
 ### The preflop rank table
 
@@ -79,6 +100,8 @@ src/calc.rs         calculator state (dealing order, validation, request specs)
 src/engine_host.rs  the engine on its own thread: queue, progress, cancel
 src/anim.rs         card flights between the deck and the slots
 src/persist.rs      settings, last setup, trainer stats; file locations
+src/platform.rs     error dialogs, crash report, GPU -> software renderer fallback
+windows/            icon and application manifest embedded in the .exe (build.rs)
 ui/data.slint       data model, theme, motion settings
 ui/cards.slint      cards, slots, deck      ui/widgets.slint  controls
 ui/calculator.slint, trainer.slint, settings.slint, app.slint   the views

@@ -15,6 +15,7 @@
 
 # Rust build output (engine/ + desktop/src-tauri)
 /target/
+/dist/
 
 # generated rank table (~24 MB; built once per machine by plo5setup)
 plo5rank.bin

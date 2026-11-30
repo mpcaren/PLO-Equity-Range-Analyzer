@@ -6,6 +6,7 @@ mod anim;
 mod calc;
 mod engine_host;
 mod persist;
+mod platform;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1362,7 +1363,24 @@ impl App {
     }
 }
 
-fn main() -> Result<(), slint::PlatformError> {
+fn main() {
+    platform::install_panic_hook();
+    let result = platform::select_renderer().and_then(|software| {
+        run().or_else(|e| {
+            if platform::fall_back_to_software(software) {
+                Ok(()) // a new copy of the app has started on the software renderer
+            } else {
+                Err(e)
+            }
+        })
+    });
+    if let Err(e) = result {
+        platform::error_box("PLO5 Equity Lab", &format!("The window could not be opened.\n\n{e}"));
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), slint::PlatformError> {
     let paths = persist::resolve();
     let mut state = persist::load_state(&paths.state);
     let (threads, presets) = persist::read_config(paths.config.as_deref());

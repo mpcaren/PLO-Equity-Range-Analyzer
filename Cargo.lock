@@ -4766,6 +4766,7 @@ version = "1.0.0"
 dependencies = [
  "arboard",
  "dirs",
+ "embed-resource",
  "plo5",
  "rfd",
  "serde",

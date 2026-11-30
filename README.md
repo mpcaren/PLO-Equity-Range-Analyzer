@@ -59,7 +59,9 @@ The same app rebuilt entirely in Rust, with a [Slint](https://slint.dev)
 interface instead of a web view: no HTML, JavaScript or browser engine,
 and the animations (cards flying between deck and slots, gliding
 selection ring, springy controls, counting numbers) are implemented
-natively. One self-contained executable; needs only Rust to build:
+natively. One self-contained executable; needs only Rust to build. On
+Windows, `build-native.bat` makes `dist\PLO5 Equity Lab.exe` (icon,
+high-DPI manifest, no console); elsewhere:
 
 ```
 cargo run --release -p plo5-native

@@ -21,3 +21,5 @@ dirs = "=7.0.0"
 
 [build-dependencies]
 slint-build = "=1.18.1"
+# Windows icon / manifest / version resources (no-op on other targets)
+embed-resource = "=3.0.12"
