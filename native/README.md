@@ -98,10 +98,12 @@ It is a regular Windows program:
 
 ### Graphics
 
-The window is drawn with the GPU (OpenGL). If that fails, as it can over
-Remote Desktop, in some virtual machines or with old graphics drivers, the
-app opens without the GPU instead. It tries the GPU again at the next
-start; after two failures in a row it waits a week or for an update.
+The window is drawn with the GPU (OpenGL 2 or later). Where there is none,
+as over Remote Desktop or in many virtual machines, it is drawn without the
+GPU, which looks the same but animates less smoothly. If the GPU fails
+while the window opens, the app reopens without it and tries the GPU again
+at the next start; after two failures in a row it waits a week or for an
+update.
 **Settings → Graphics** shows what is in use and can force either one. If
 the window opens but stays blank, start the app once with the environment
 variable `SLINT_BACKEND=winit-software` and choose *Software* there.

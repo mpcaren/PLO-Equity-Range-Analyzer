@@ -1166,6 +1166,7 @@ impl App {
         d.set_gfx_restart(match self.renderer {
             Env => false,
             Gpu => mode == Mode::Software,
+            NoGpu => false,
             Software => mode != Mode::Software,
             Fallback { .. } => mode == Mode::Gpu,
         });
@@ -1543,12 +1544,18 @@ fn main() {
     std::process::exit(1);
 }
 
-fn run(paths: Paths, mut state: State, renderer: platform::Renderer) -> Result<(), slint::PlatformError> {
+fn run(paths: Paths, mut state: State, mut renderer: platform::Renderer) -> Result<(), slint::PlatformError> {
     let (threads, presets) = persist::read_config(paths.config.as_deref());
     let host = EngineHost::start(threads, presets, paths.ranks.clone());
 
     let data_dir = paths.data_dir.clone();
     let ui = AppWindow::new()?;
+    // Slint may have settled for its software renderer, which is the one
+    // that cannot report its frames
+    if renderer == platform::Renderer::Gpu && ui.window().set_rendering_notifier(|_, _| {}).is_err() {
+        renderer = platform::Renderer::NoGpu;
+        platform::gpu_worked(&data_dir);
+    }
     let d = ui.global::<Data>();
     let s = state.settings.clone();
     d.set_view(s.view.min(3) as i32);

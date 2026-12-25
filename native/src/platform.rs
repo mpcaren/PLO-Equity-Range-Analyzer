@@ -1,13 +1,19 @@
 //! Operating-system integration: native error dialogs, a crash report for
 //! a program without a console, and the choice of renderer.
 //!
-//! The window is drawn with the GPU (OpenGL) when it can be. Where that
-//! fails (Remote Desktop, some virtual machines, old or missing graphics
-//! drivers) the app starts itself again with Slint's software renderer,
-//! which needs no GPU. One failure may be a passing problem, so the next
-//! start tries the GPU again; after two in a row it stays on software for a
-//! week or until the app is updated. Settings can force either renderer,
-//! and the `SLINT_BACKEND` environment variable overrides everything.
+//! The window is drawn with the GPU (OpenGL) when it can be, and otherwise
+//! with Slint's software renderer, which needs no GPU. There are two ways
+//! to get there:
+//!
+//! - On Windows, Slint looks for OpenGL 2 at every start and draws in
+//!   software if there is none (Remote Desktop, many virtual machines).
+//! - Where OpenGL is there but fails while the window opens, the app starts
+//!   itself again with the software renderer. One failure may be a passing
+//!   problem, so the next start tries the GPU again; after two in a row it
+//!   stays on software for a week or until the app is updated.
+//!
+//! Settings can force either renderer, and the `SLINT_BACKEND` environment
+//! variable overrides everything.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,6 +89,8 @@ impl Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Renderer {
     Gpu,
+    /// Slint found no usable OpenGL and draws in software
+    NoGpu,
     /// chosen in Settings
     Software,
     /// the GPU failed; `retry_next` = it is tried again at the next start
@@ -95,6 +103,7 @@ impl Renderer {
     pub fn describe(&self) -> &'static str {
         match self {
             Renderer::Gpu => "Now drawing with the GPU.",
+            Renderer::NoGpu => "Now drawing without the GPU: its driver offers no OpenGL 2. Every start checks again.",
             Renderer::Software => "Now drawing without the GPU.",
             Renderer::Fallback { retry_next: true } => "The GPU could not open the window, so it is drawn without it. The next start tries the GPU again.",
             Renderer::Fallback { retry_next: false } => {

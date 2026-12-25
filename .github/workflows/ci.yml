@@ -92,7 +92,7 @@ jobs:
       - name: Build
         shell: cmd
         run: build-native.bat
-      # as is, with the software renderer, and with OpenGL out of order
+      # as is, with the software renderer, and worked like a screen reader does
       - name: Start it
         shell: pwsh
         run: .github/scripts/start-app.ps1 "dist\PLO5 Equity Lab.exe"
