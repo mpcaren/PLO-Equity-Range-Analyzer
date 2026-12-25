@@ -36,7 +36,7 @@ component Modal inherits FocusScope {
             y: max(20px, min((root.height - (root.card-min-h > 0px ? root.card-min-h : self.height)) / 2, root.height - self.height - 20px)) + (root.on ? 0px : 24px);
             animate y { duration: Motion.med; easing: Ease.spring; }
             border-radius: 20px;
-            background: @linear-gradient(180deg, #17221d 0%, #111915 100%);
+            background: Theme.flat ? #141e19 : @linear-gradient(180deg, #17221d 0%, #111915 100%);
             border-width: 1px;
             border-color: Theme.line2;
             drop-shadow-blur: 60px;

@@ -100,7 +100,7 @@ It is a regular Windows program:
 
 The window is drawn with the GPU (OpenGL 2 or later). Where there is none,
 as over Remote Desktop or in many virtual machines, it is drawn without the
-GPU, which looks the same but animates less smoothly. If the GPU fails
+GPU, with plainer colours, no shadows and less smooth animation. If the GPU fails
 while the window opens, the app reopens without it and tries the GPU again
 at the next start; after two failures in a row it waits a week or for an
 update.

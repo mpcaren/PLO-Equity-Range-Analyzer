@@ -41,7 +41,7 @@ component CardLine inherits VerticalLayout {
 
 component Felt inherits Rectangle {
     border-radius: 16px;
-    background: @radial-gradient(circle, Theme.felt1 0%, Theme.felt2 55%, Theme.felt3 100%);
+    background: Theme.flat ? Theme.felt2 : @radial-gradient(circle, Theme.felt1 0%, Theme.felt2 55%, Theme.felt3 100%);
     border-width: 1px;
     border-color: #ffffff0d;
     HorizontalLayout {
@@ -77,7 +77,7 @@ component RevealBar inherits Rectangle {
         x: 0;
         width: root.on ? root.width * clamp(root.fill, 0, 100) / 100 : 0px;
         border-radius: 6px;
-        background: @linear-gradient(90deg, #0d8f66 0%, Theme.accent 100%);
+        background: Theme.flat ? Theme.accent : @linear-gradient(90deg, #0d8f66 0%, Theme.accent 100%);
         drop-shadow-blur: 14px;
         drop-shadow-color: #34d39966;
         animate width { duration: Motion.slow; easing: Ease.smooth; delay: 50ms; }
@@ -144,7 +144,7 @@ component BigNumber inherits VerticalLayout {
 component Stage inherits Rectangle {
     in property <int> qn;
     border-radius: 20px;
-    background: @linear-gradient(180deg, Theme.surface2 0%, Theme.surface 100%);
+    background: Theme.flat ? #121a17 : @linear-gradient(180deg, Theme.surface2 0%, Theme.surface 100%);
     border-width: 1px;
     border-color: Theme.line;
     drop-shadow-blur: 30px;

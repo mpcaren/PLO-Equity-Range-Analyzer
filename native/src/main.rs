@@ -1552,7 +1552,9 @@ fn run(paths: Paths, mut state: State, mut renderer: platform::Renderer) -> Resu
     let ui = AppWindow::new()?;
     // Slint may have settled for its software renderer, which is the one
     // that cannot report its frames
-    if renderer == platform::Renderer::Gpu && ui.window().set_rendering_notifier(|_, _| {}).is_err() {
+    let flat = ui.window().set_rendering_notifier(|_, _| {}).is_err();
+    ui.global::<Theme>().set_flat(flat);
+    if flat && renderer == platform::Renderer::Gpu {
         renderer = platform::Renderer::NoGpu;
         platform::gpu_worked(&data_dir);
     }

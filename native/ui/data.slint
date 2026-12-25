@@ -65,6 +65,9 @@ export global Theme {
     out property <color> felt2: #123022;
     out property <color> felt3: #0b1f16;
     in-out property <bool> four-color: true;
+    // drawing without the GPU: that renderer gives gradients square corners
+    // and stray dots, so rounded shapes are filled with one colour instead
+    in-out property <bool> flat: false;
     out property <[color]> player-colors: [#5cb2ff, #ff7a93, #ffc65c, #b38cff, #3fe0c5, #a6e35e];
     out property <[color]> cat-colors: [#64748b, #60a5fa, #22d3ee, #34d399, #a3e635, #facc15, #fb923c, #f472b6, #c084fc];
 

@@ -390,7 +390,7 @@ component PlayerRow inherits Rectangle {
                             border-radius: 5px;
                             border-width: 2px;
                             border-color: #e7dfc8;
-                            background: @linear-gradient(160deg, #2a5f48 0%, #163628 100%);
+                            background: Theme.flat ? #204836 : @linear-gradient(160deg, #2a5f48 0%, #163628 100%);
                             drop-shadow-blur: 8px;
                             drop-shadow-color: #000000b0;
                             transform-origin: { x: self.width / 2, y: self.height * 1.2 };
@@ -457,7 +457,7 @@ component TablePanel inherits Panel {
     }
     Rectangle {
         border-radius: 13px;
-        background: @radial-gradient(circle, Theme.felt1 0%, Theme.felt2 55%, Theme.felt3 100%);
+        background: Theme.flat ? Theme.felt2 : @radial-gradient(circle, Theme.felt1 0%, Theme.felt2 55%, Theme.felt3 100%);
         border-width: 1px;
         border-color: #ffffff0d;
         HorizontalLayout {
@@ -558,7 +558,7 @@ component DeckDock inherits Rectangle {
     animate height { duration: Motion.med; easing: Ease.smooth; }
     clip: true;
     border-radius: 16px;
-    background: @linear-gradient(180deg, #141d19f8 0%, #0d1310fc 100%);
+    background: Theme.flat ? #111814 : @linear-gradient(180deg, #141d19f8 0%, #0d1310fc 100%);
     border-width: 1px;
     border-color: Theme.line;
     drop-shadow-blur: 30px;
@@ -638,7 +638,7 @@ component CalcButton inherits Rectangle {
     accessible-label: run ? "Cancel" : "Calculate";
     accessible-enabled: on;
     accessible-action-default => { root.act(); }
-    background: run ? Theme.surface3 : !Data.can-calc ? Theme.surface3 : ta.has-hover ? @linear-gradient(135deg, #5cecb8 0%, #14c48b 55%, #0ea877 100%) : @linear-gradient(135deg, #4be6ae 0%, #10b981 55%, #0b9a6e 100%);
+    background: run ? Theme.surface3 : !Data.can-calc ? Theme.surface3 : Theme.flat ? (ta.has-hover ? #2fd39d : #1fc592) : ta.has-hover ? @linear-gradient(135deg, #5cecb8 0%, #14c48b 55%, #0ea877 100%) : @linear-gradient(135deg, #4be6ae 0%, #10b981 55%, #0b9a6e 100%);
     border-width: run || !Data.can-calc ? 1px : 0px;
     border-color: Theme.line2;
     drop-shadow-blur: run || !Data.can-calc ? 0px : 26px;

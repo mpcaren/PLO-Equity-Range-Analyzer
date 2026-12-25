@@ -40,7 +40,7 @@ export component PlayingCard inherits Rectangle {
     property <int> rank: floor(card / 4);
     property <color> ink: Theme.ink(suit);
     border-radius: self.width * 0.14;
-    background: @linear-gradient(170deg, #fffefb 0%, #f4f1e8 60%, #ebe6da 100%);
+    background: Theme.flat ? #f8f5ed : @linear-gradient(170deg, #fffefb 0%, #f4f1e8 60%, #ebe6da 100%);
     border-width: 1px;
     border-color: #00000018;
     drop-shadow-blur: 10px;
@@ -245,7 +245,7 @@ export component HandChips inherits HorizontalLayout {
         width: 28px;
         height: 30px;
         border-radius: 5px;
-        background: @linear-gradient(170deg, #fffefb 0%, #eee9de 100%);
+        background: Theme.flat ? #f8f5ed : @linear-gradient(170deg, #fffefb 0%, #eee9de 100%);
         drop-shadow-blur: 2px;
         drop-shadow-color: #00000080;
         HorizontalLayout {

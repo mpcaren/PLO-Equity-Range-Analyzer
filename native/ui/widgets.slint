@@ -9,7 +9,7 @@ export component Panel inherits Rectangle {
     in property <length> pad: 16px;
     vertical-stretch: 0;
     border-radius: 16px;
-    background: @linear-gradient(180deg, Theme.surface2 0%, Theme.surface 100%);
+    background: Theme.flat ? #121a17 : @linear-gradient(180deg, Theme.surface2 0%, Theme.surface 100%);
     border-width: 1px;
     border-color: Theme.line;
     drop-shadow-blur: 30px;
@@ -130,7 +130,7 @@ export component Btn inherits Rectangle {
     vertical-stretch: 0;
     border-radius: 9px;
     opacity: enabled ? 1 : 0.38;
-    background: variant == 2 ? (ta.has-hover && enabled ? @linear-gradient(135deg, #5cecb8 0%, #14c48b 100%) : @linear-gradient(135deg, #46e3aa 0%, Theme.accent2 100%))
+    background: variant == 2 ? (Theme.flat ? (ta.has-hover && enabled ? #38d8a1 : #2bce95) : ta.has-hover && enabled ? @linear-gradient(135deg, #5cecb8 0%, #14c48b 100%) : @linear-gradient(135deg, #46e3aa 0%, Theme.accent2 100%))
         : variant == 1 ? (ta.has-hover && enabled ? #ffffff1a : #ffffff0f)
         : (ta.has-hover && enabled ? #ffffff0e : transparent);
     border-width: variant == 1 ? 1px : 0px;
@@ -256,7 +256,7 @@ export component Segmented inherits Rectangle {
         width: root.seg-w;
         height: root.height - 2 * root.pad;
         border-radius: 8px;
-        background: @linear-gradient(180deg, #24322c 0%, #1c2823 100%);
+        background: Theme.flat ? #202d28 : @linear-gradient(180deg, #24322c 0%, #1c2823 100%);
         border-width: 1px;
         border-color: Theme.line2;
         drop-shadow-blur: 10px;
@@ -469,7 +469,7 @@ export component RangeSlider inherits Rectangle {
         y: (root.height - self.height) / 2;
         height: root.compact ? 4px : 6px;
         border-radius: self.height / 2;
-        background: @linear-gradient(90deg, #ffffff0a 0%, #ffffff24 100%);
+        background: Theme.flat ? #ffffff18 : @linear-gradient(90deg, #ffffff0a 0%, #ffffff24 100%);
     }
     Rectangle {  // band
         x: root.width * root.lo / 100;
@@ -477,7 +477,7 @@ export component RangeSlider inherits Rectangle {
         y: (root.height - self.height) / 2;
         height: root.compact ? 4px : 6px;
         border-radius: self.height / 2;
-        background: @linear-gradient(90deg, root.pc.transparentize(60%) 0%, root.pc 100%);
+        background: Theme.flat ? root.pc : @linear-gradient(90deg, root.pc.transparentize(60%) 0%, root.pc 100%);
         drop-shadow-blur: 10px;
         drop-shadow-color: root.pc.transparentize(55%);
         animate x, width { duration: root.drag == 0 ? Motion.med : 0ms; easing: Ease.smooth; }
