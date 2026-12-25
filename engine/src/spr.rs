@@ -1,6 +1,6 @@
 //! Stack-off thresholds across SPRs (port of src/spr.c).
 
-use crate::{Engine, Error, Player, Result, MAX_PLAYERS};
+use crate::{Engine, Error, Player, RangeSpec, Result, MAX_PLAYERS};
 
 pub fn stack(spr: f64, pot: f64) -> f64 {
     spr * pot
@@ -67,6 +67,22 @@ impl Engine {
         trials: u64,
         seed: u64,
     ) -> Result<SprRow> {
+        self.spr_row_vs(hero, board, &RangeSpec::band(trim_lo, trim_hi), nopp, pot, spr, trials, seed)
+    }
+
+    /// the same against any villain range (its band is the trimmed one)
+    #[allow(clippy::too_many_arguments)]
+    pub fn spr_row_vs(
+        &mut self,
+        hero: [usize; 5],
+        board: &[usize],
+        villain: &RangeSpec,
+        nopp: usize,
+        pot: f64,
+        spr: f64,
+        trials: u64,
+        seed: u64,
+    ) -> Result<SprRow> {
         if pot <= 0.0 || spr < 0.0 {
             return Err(Error::Arg);
         }
@@ -75,7 +91,7 @@ impl Engine {
         }
         let nway = nopp + 1;
         let mut players = vec![Player::Fixed(hero)];
-        players.extend((0..nopp).map(|_| Player::Range { lo: trim_lo, hi: trim_hi, chain: vec![] }));
+        players.extend((0..nopp).map(|_| Player::Range(villain.clone())));
         let r = self.equity(&players, board, None, &[], trials, 0, seed)?;
         let need = eq_needed(spr, nway);
         Ok(SprRow {
@@ -83,8 +99,8 @@ impl Engine {
             stack: stack(spr, pot),
             pot_final: pot_final(spr, pot, nway),
             mdf: mdf(spr),
-            trim_lo,
-            trim_hi,
+            trim_lo: villain.lo,
+            trim_hi: villain.hi,
             eq_needed: need,
             hero_eq: r.equity[0],
             ci95: r.ci95[0],

@@ -9,10 +9,44 @@
 //! units of 1/120. Sums are exact and independent of the thread split.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::eval::{choose64, tables, BView, OHand, PTab, NCAT};
+use crate::handtypes::{BoardCtx, HandExpr};
 use crate::rng::{splitmix64, Rng};
-use crate::{take_card, Engine, Error, Result, MAX_PLAYERS};
+use crate::{par_each, take_card, Base, Engine, Error, Progress, RankKey, RankList, Result, MAX_PLAYERS};
+
+/// A range of holdings. Percentiles run from 0 (weakest) to 100.
+///
+/// It is read in the order a hand is played. `pre` and `start` say which
+/// hands get dealt in at all: a band of the preflop table, and a
+/// starting-hand type. `chain` then keeps a band of what is left on each
+/// earlier street (flop, then turn), and `lo..hi` a band on the current
+/// board, each time ranked against the other survivors. `made` finally
+/// keeps only hands of a type on the current board.
+///
+/// With no board, `lo..hi` is a band of the preflop table; `pre` narrows
+/// the same table and `chain` and `made` do not apply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeSpec {
+    pub lo: f64,
+    pub hi: f64,
+    pub chain: Vec<(f64, f64)>,
+    pub pre: Option<(f64, f64)>,
+    pub start: Option<HandExpr>,
+    pub made: Option<HandExpr>,
+}
+
+impl RangeSpec {
+    /// a plain percentile band
+    pub fn band(lo: f64, hi: f64) -> RangeSpec {
+        RangeSpec { lo, hi, chain: vec![], pre: None, start: None, made: None }
+    }
+
+    fn base(&self) -> Base {
+        Base { pre: self.pre, start: self.start.clone() }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Player {
@@ -20,10 +54,8 @@ pub enum Player {
     Fixed([usize; 5]),
     /// a random hand every trial
     Random,
-    /// percentile band `lo..hi` (0 weakest, 100 strongest) of the
-    /// distribution for the board in play; `chain` optionally narrows it
-    /// street by street: (lo, hi) of the flop, then the turn, survivors
-    Range { lo: f64, hi: f64, chain: Vec<(f64, f64)> },
+    /// a random hand from a range every trial
+    Range(RangeSpec),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -43,10 +75,34 @@ pub struct EquityResult {
     pub hand_type: Vec<[f64; NCAT]>,
     /// board B, double-board mode only
     pub hand_type_b: Vec<[f64; NCAT]>,
+    /// for range players, how many hands of the range the known cards leave
+    pub combos: Vec<Option<u32>>,
+}
+
+/// what a filtered hand list depends on: the ranking (None = the preflop
+/// table), its band, and the preflop / starting / board filters
+pub(crate) type ListKey = (Option<RankKey>, (f64, f64), Base, Option<HandExpr>, Vec<Vec<usize>>);
+
+/// the hands of a range, weakest first
+#[derive(Clone)]
+pub(crate) enum HandList {
+    /// a slice of a ranking
+    Slice(Arc<RankList>, usize, usize),
+    /// picked out by a filter
+    Picked(Arc<Vec<[u8; 5]>>),
+}
+
+impl HandList {
+    pub(crate) fn cards(&self) -> &[[u8; 5]] {
+        match self {
+            HandList::Slice(l, lo, hi) => &l.cards[*lo..*hi],
+            HandList::Picked(v) => v,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum PType {
+pub(crate) enum PType {
     Fixed,
     Random,
     Range,
@@ -55,10 +111,18 @@ enum PType {
 const SHARE_U1: u64 = 60;
 const SHARE_U2: u64 = 120;
 const SHARE_OF: [u64; MAX_PLAYERS + 1] = [0, 60, 30, 20, 15, 12, 10];
+/// clashing draws in a row before a deal is given up as impossible
+const MAX_TRIES: u32 = 100_000;
+/// with three or more ranges: trials between fresh deals, clashing draws
+/// allowed per hand, and fresh deals tried before giving up
+const RESTART: u64 = 32;
+const REDRAWS: u32 = 1000;
+const MAX_DEALS: u32 = 200;
 /// evaluate this many boards or more before a fixed hand gets a PTab
 const PTAB_MIN_BOARDS: u64 = 20_000;
 
-struct Setup<'a> {
+#[derive(Clone)]
+pub(crate) struct Setup<'a> {
     np: usize,
     nboard: usize,
     bcard: [usize; 5],
@@ -68,8 +132,6 @@ struct Setup<'a> {
     oh: [OHand; MAX_PLAYERS],
     pt: [Option<&'a PTab>; MAX_PLAYERS],
     ptype: [PType; MAX_PLAYERS],
-    rlo: [u32; MAX_PLAYERS],
-    rhi: [u32; MAX_PLAYERS],
     rtab: [&'a [[u8; 5]]; MAX_PLAYERS],
     nrand: usize,
     nrange: usize,
@@ -193,6 +255,88 @@ impl Setup<'_> {
         }
     }
 
+    /// Deal every range player a hand, so that each legal combination of
+    /// hands is equally likely. Redrawing only the later player when two
+    /// hands share a card would favour the earlier player's hands.
+    ///
+    /// With one or two ranges, all are redrawn on a clash. With more that
+    /// takes too long, so the hands `held` from the last trial are redrawn
+    /// one player at a time around the others, which has the same long-run
+    /// distribution; every `RESTART` trials they are dealt afresh. Returns
+    /// the used cards, or None if no legal deal was found.
+    #[inline]
+    fn deal_ranges(&self, rng: &mut Rng, ranged: &[usize], trial: u64, held: &mut [u64; MAX_PLAYERS], rh: &mut [OHand; MAX_PLAYERS]) -> Option<u64> {
+        let t = tables();
+        // a hand of p's range clear of `avoid`
+        let draw = |rng: &mut Rng, p: usize, avoid: u64, tries: &mut u32, max: u32| loop {
+            let cd = &self.rtab[p][rng.below(self.rtab[p].len() as u32) as usize];
+            let m = mask_of(cd);
+            if m & avoid == 0 {
+                return Some((cd, m));
+            }
+            *tries += 1;
+            if *tries >= max {
+                return None;
+            }
+        };
+        if let [p] = *ranged {
+            let (cd, m) = draw(rng, p, self.base_used, &mut 0, MAX_TRIES)?;
+            rh[p] = t.ohand(cd);
+            return Some(self.base_used | m);
+        }
+        if let [p, q] = *ranged {
+            let mut tries = 0;
+            loop {
+                let (c1, m1) = draw(rng, p, self.base_used, &mut tries, MAX_TRIES)?;
+                let (c2, m2) = draw(rng, q, self.base_used, &mut tries, MAX_TRIES)?;
+                if m1 & m2 == 0 {
+                    rh[p] = t.ohand(c1);
+                    rh[q] = t.ohand(c2);
+                    return Some(self.base_used | m1 | m2);
+                }
+                tries += 1;
+                if tries >= MAX_TRIES {
+                    return None;
+                }
+            }
+        }
+        let mut sweeps = 1;
+        if trial % RESTART == 0 {
+            // hands already dealt may leave a later player none: start over
+            let mut deals = 0;
+            'deal: loop {
+                let mut used = self.base_used;
+                for &p in ranged {
+                    let Some((cd, m)) = draw(rng, p, used, &mut 0, REDRAWS) else {
+                        deals += 1;
+                        if deals >= MAX_DEALS {
+                            return None;
+                        }
+                        continue 'deal;
+                    };
+                    rh[p] = t.ohand(cd);
+                    held[p] = m;
+                    used |= m;
+                }
+                break;
+            }
+            sweeps = 2;
+        }
+        let mut used = ranged.iter().fold(self.base_used, |u, &p| u | held[p]);
+        for _ in 0..sweeps {
+            for &p in ranged {
+                // the hand held now is always possible, so keep it if
+                // nothing else turns up
+                if let Some((cd, m)) = draw(rng, p, used & !held[p], &mut 0, REDRAWS) {
+                    rh[p] = t.ohand(cd);
+                    used = used & !held[p] | m;
+                    held[p] = m;
+                }
+            }
+        }
+        Some(used)
+    }
+
     fn run_mc(&self, w: &mut Acc, seed: u64, cancel: &AtomicBool) {
         let t = tables();
         let mut rng = Rng::new(seed);
@@ -205,6 +349,7 @@ impl Setup<'_> {
         let mut bc2 = self.bcard2;
         let mut rh = [OHand::default(); MAX_PLAYERS];
         let ranged: Vec<usize> = (0..self.np).filter(|&p| self.ptype[p] == PType::Range).collect();
+        let mut held = [0u64; MAX_PLAYERS];
 
         for tr in 0..w.trials {
             if tr & 4095 == 0 && cancel.load(Ordering::Relaxed) {
@@ -228,28 +373,12 @@ impl Setup<'_> {
                     }
                 }
             } else {
-                // range players: rejection-sample a combo from the table
-                // slice, then fill boards and random hands by rejection
-                let mut used = self.base_used;
-                for &p in &ranged {
-                    let span = self.rhi[p] - self.rlo[p];
-                    let mut tries = 0;
-                    loop {
-                        let ix = self.rlo[p] + rng.below(span);
-                        let cd = &self.rtab[p][ix as usize];
-                        let m = cd.iter().fold(0u64, |m, &c| m | 1u64 << c);
-                        if m & used == 0 {
-                            used |= m;
-                            rh[p] = t.ohand(cd);
-                            break;
-                        }
-                        tries += 1;
-                        if tries >= 100_000 {
-                            w.failed = true;
-                            return;
-                        }
-                    }
-                }
+                // range players' hands, then boards and random hands from
+                // the cards they leave (by rejection)
+                let Some(mut used) = self.deal_ranges(&mut rng, &ranged, tr, &mut held, &mut rh) else {
+                    w.failed = true;
+                    return;
+                };
                 let draw = |rng: &mut Rng, used: &mut u64| loop {
                     let cx = deck[rng.below(n as u32) as usize];
                     if *used >> cx & 1 == 0 {
@@ -278,7 +407,7 @@ impl Setup<'_> {
                 // from a copy of the generator and start fetching them now
                 let mut pk = rng.clone();
                 for &p in &ranged {
-                    let ix = self.rlo[p] + pk.below(self.rhi[p] - self.rlo[p]);
+                    let ix = pk.below(self.rtab[p].len() as u32);
                     prefetch(&self.rtab[p][ix as usize]);
                 }
             }
@@ -486,6 +615,127 @@ fn comb_next(idx: &mut [usize], n: usize) -> bool {
     true
 }
 
+#[inline]
+pub(crate) fn mask_of(h: &[u8; 5]) -> u64 {
+    h.iter().fold(0, |m, &c| m | 1 << c)
+}
+
+/// A checked request with every range worked out, ready to simulate.
+pub(crate) struct Prep {
+    pub np: usize,
+    pub db: bool,
+    pub board: Vec<usize>,
+    pub board2: Vec<usize>,
+    /// every known card: boards, dead cards and fixed hands
+    pub used: u64,
+    pub ptype: [PType; MAX_PLAYERS],
+    pub fixed: [[usize; 5]; MAX_PLAYERS],
+    pub hands: [Option<HandList>; MAX_PLAYERS],
+}
+
+impl Prep {
+    pub fn list(&self, p: usize) -> &[[u8; 5]] {
+        self.hands[p].as_ref().map_or(&[], |h| h.cards())
+    }
+
+    pub fn setup(&self) -> Result<Setup<'_>> {
+        let t = tables();
+        let mut st = Setup {
+            np: self.np,
+            nboard: self.board.len(),
+            bcard: [0; 5],
+            db: self.db,
+            nboard2: self.board2.len(),
+            bcard2: [0; 5],
+            oh: [OHand::default(); MAX_PLAYERS],
+            pt: [None; MAX_PLAYERS],
+            ptype: self.ptype,
+            rtab: std::array::from_fn(|p| self.list(p)),
+            nrand: 0,
+            nrange: 0,
+            avail: (0..52).filter(|&c| self.used >> c & 1 == 0).collect(),
+            base_used: self.used,
+        };
+        st.bcard[..self.board.len()].copy_from_slice(&self.board);
+        st.bcard2[..self.board2.len()].copy_from_slice(&self.board2);
+        for p in 0..self.np {
+            match self.ptype[p] {
+                PType::Fixed => st.oh[p] = t.ohand(&self.fixed[p]),
+                PType::Random => st.nrand += 1,
+                PType::Range => st.nrange += 1,
+            }
+        }
+        st.check_deck()?;
+        Ok(st)
+    }
+}
+
+impl Setup<'_> {
+    fn runouts(&self) -> (usize, usize) {
+        (5 - self.nboard, if self.db { 5 - self.nboard2 } else { 0 })
+    }
+
+    fn check_deck(&self) -> Result<()> {
+        let (need, need2) = self.runouts();
+        if self.avail.len() < need + need2 + 5 * (self.nrand + self.nrange) {
+            return Err(Error::Deck);
+        }
+        Ok(())
+    }
+
+    fn know(&mut self, cards: u64) {
+        self.base_used |= cards;
+        let used = self.base_used;
+        self.avail.retain(|&c| used >> c & 1 == 0);
+    }
+
+    /// deal one more known card to the board
+    pub fn with_card(&self, c: usize) -> Result<Self> {
+        let mut st = self.clone();
+        st.bcard[st.nboard] = c;
+        st.nboard += 1;
+        st.know(1 << c);
+        st.check_deck()?;
+        Ok(st)
+    }
+
+    /// give player `p` (random or on a range) a known hand
+    pub fn with_hand(&self, p: usize, h: &[u8; 5]) -> Result<Self> {
+        let mut st = self.clone();
+        match st.ptype[p] {
+            PType::Random => st.nrand -= 1,
+            PType::Range => st.nrange -= 1,
+            PType::Fixed => return Err(Error::Arg),
+        }
+        st.ptype[p] = PType::Fixed;
+        st.oh[p] = tables().ohand(h);
+        st.know(mask_of(h));
+        st.check_deck()?;
+        Ok(st)
+    }
+
+    /// Player `p`'s equity on the calling thread: exact if everything else
+    /// is known and there are at most `trials` runouts, else simulated.
+    pub fn equity_of(&self, p: usize, trials: u64, seed: u64, cancel: &AtomicBool) -> Result<f64> {
+        let (need, need2) = self.runouts();
+        let n = self.avail.len();
+        let combos = choose64(n as i64, need as i64) * choose64((n - need) as i64, need2 as i64);
+        let mut w = Acc::new(trials);
+        if self.nrand + self.nrange == 0 && combos <= trials {
+            if self.db { self.run_exact_db(&mut w, 0, combos, cancel) } else { self.run_exact(&mut w, 0, combos, cancel) }
+        } else {
+            self.run_mc(&mut w, seed, cancel);
+        }
+        if w.cancelled {
+            return Err(Error::Cancelled);
+        }
+        if w.failed {
+            return Err(Error::Range);
+        }
+        Ok(w.sum[p] as f64 / (if self.db { SHARE_U2 } else { SHARE_U1 } as f64 * w.trials as f64))
+    }
+}
+
 impl Engine {
     /// Equity on one board (`board2` = None) or split between two boards
     /// (`board2` = Some, double-board mode; pass Some(&[]) for two empty
@@ -503,6 +753,13 @@ impl Engine {
         max_enum: u64,
         seed: u64,
     ) -> Result<EquityResult> {
+        let prep = self.prepare(players, board, board2, dead, &mut |_, _| {})?;
+        self.simulate(&prep.setup()?, trials, max_enum, seed)
+    }
+
+    /// Check a request and work out its ranges (`progress` reports ranking
+    /// builds).
+    pub(crate) fn prepare(&mut self, players: &[Player], board: &[usize], board2: Option<&[usize]>, dead: &[usize], progress: Progress) -> Result<Prep> {
         let np = players.len();
         if !(2..=MAX_PLAYERS).contains(&np) {
             return Err(Error::Players);
@@ -512,162 +769,166 @@ impl Engine {
         if !matches!(board.len(), 0 | 3 | 4 | 5) || (db && !matches!(board2.len(), 0 | 3 | 4 | 5)) {
             return Err(Error::Board);
         }
-        let t = tables();
-
-        let mut used = 0u64;
-        let mut ptype = [PType::Random; MAX_PLAYERS];
-        let mut oh = [OHand::default(); MAX_PLAYERS];
-        let mut band = [(0f64, 0f64); MAX_PLAYERS];
-        let (mut nrand, mut nrange) = (0, 0);
+        let mut prep = Prep {
+            np,
+            db,
+            board: board.to_vec(),
+            board2: board2.to_vec(),
+            used: 0,
+            ptype: [PType::Random; MAX_PLAYERS],
+            fixed: [[0; 5]; MAX_PLAYERS],
+            hands: Default::default(),
+        };
         for (p, pl) in players.iter().enumerate() {
             match pl {
                 Player::Fixed(c) => {
-                    ptype[p] = PType::Fixed;
+                    prep.ptype[p] = PType::Fixed;
                     for &x in c {
-                        take_card(x, &mut used)?;
+                        take_card(x, &mut prep.used)?;
                     }
-                    oh[p] = t.ohand(c);
+                    prep.fixed[p] = *c;
                 }
-                Player::Random => {
-                    ptype[p] = PType::Random;
-                    nrand += 1;
-                }
-                Player::Range { lo, hi, chain } => {
-                    let (lo, hi) = (lo.max(0.0), hi.min(100.0));
-                    if hi <= lo || chain.len() > crate::CHAIN_MAX {
+                Player::Random => {}
+                Player::Range(r) => {
+                    if r.hi.min(100.0) <= r.lo.max(0.0) || r.chain.len() > crate::CHAIN_MAX {
                         return Err(Error::Arg);
                     }
-                    ptype[p] = PType::Range;
-                    band[p] = (lo, hi);
-                    nrange += 1;
+                    prep.ptype[p] = PType::Range;
                 }
             }
         }
-        let mut bcard = [0usize; 5];
-        for (i, &c) in board.iter().enumerate() {
-            take_card(c, &mut used)?;
-            bcard[i] = c;
+        for &c in board.iter().chain(board2).chain(dead) {
+            take_card(c, &mut prep.used)?;
         }
-        let mut bcard2 = [0usize; 5];
-        for (i, &c) in board2.iter().enumerate() {
-            take_card(c, &mut used)?;
-            bcard2[i] = c;
-        }
-        for &c in dead {
-            take_card(c, &mut used)?;
-        }
-        let avail: Vec<usize> = (0..52).filter(|&c| used >> c & 1 == 0).collect();
-
-        // range players: the static preflop table with no board, else the
-        // board-conditional table (built on demand and cached); double
-        // board needs both boards ranked (or neither). A chained player
-        // (single board only) gets its own narrowed ranking.
-        let is_chained = |p: usize| matches!(&players[p], Player::Range { chain, .. } if !db && !chain.is_empty() && board.len() >= 3);
-        // 0 preflop, 1 board, 2 two-board, 3 the player's chain
-        let mut psrc = [0u8; MAX_PLAYERS];
-        if nrange > 0 {
-            let need_shared = (0..np).any(|p| ptype[p] == PType::Range && !is_chained(p));
-            let mut shared = 0u8;
-            if need_shared {
-                if db {
-                    if board.is_empty() && board2.is_empty() {
-                        if !self.ranks_loaded() {
-                            return Err(Error::Ranks);
-                        }
-                    } else if board.len() >= 3 && board2.len() >= 3 {
-                        self.board_ranks_build2(board, board2, 0, &mut |_, _| {})?;
-                        shared = 2;
-                    } else {
-                        return Err(Error::Ranks);
-                    }
-                } else if !board.is_empty() {
-                    self.board_ranks_build(board, 0, &mut |_, _| {})?;
-                    shared = 1;
-                } else if !self.ranks_loaded() {
-                    return Err(Error::Ranks);
-                }
-            }
-            for p in 0..np {
-                if ptype[p] != PType::Range {
-                    continue;
-                }
-                if is_chained(p) {
-                    let Player::Range { chain, .. } = &players[p] else { unreachable!() };
-                    let lo: Vec<f64> = chain.iter().map(|c| c.0).collect();
-                    let hi: Vec<f64> = chain.iter().map(|c| c.1).collect();
-                    self.chain_rank_build(p, board, &lo, &hi, 0, &mut |_, _| {})?;
-                    psrc[p] = 3;
-                } else {
-                    psrc[p] = shared;
-                }
+        for (p, pl) in players.iter().enumerate() {
+            if let Player::Range(r) = pl {
+                prep.hands[p] = Some(self.range_hands(r, board, db.then_some(board2), progress)?);
             }
         }
         if self.cancelled() {
             return Err(Error::Cancelled);
         }
+        Ok(prep)
+    }
 
-        let mut rtab: [&[[u8; 5]]; MAX_PLAYERS] = [&[]; MAX_PLAYERS];
-        let mut rlo = [0u32; MAX_PLAYERS];
-        let mut rhi = [0u32; MAX_PLAYERS];
-        for p in 0..np {
-            if ptype[p] != PType::Range {
-                continue;
-            }
-            let list = match psrc[p] {
-                3 => self.chain_table(p),
-                2 => self.board_table2(board, board2),
-                1 => self.board_table(board),
-                _ => self.ranks(),
-            }
-            .ok_or(Error::Ranks)?;
-            let n = list.len();
-            rtab[p] = &list.cards;
-            rlo[p] = (band[p].0 / 100.0 * n as f64) as u32;
-            rhi[p] = ((band[p].1 / 100.0 * n as f64) as u32).min(n);
-            if rhi[p] <= rlo[p] {
-                rhi[p] = rlo[p] + 1;
-            }
+    /// The hands of a range on this board (or pair of boards), weakest
+    /// first. Percentiles come from the preflop table with no board, else
+    /// from the board ranking, built on demand; a double board needs both
+    /// boards ranked, or neither.
+    fn range_hands(&mut self, r: &RangeSpec, board: &[usize], board2: Option<&[usize]>, progress: Progress) -> Result<HandList> {
+        let (lo, hi) = (r.lo.max(0.0), r.hi.min(100.0));
+        let base = r.base();
+        let runouts = self.flop_runouts.max(1);
+        let key = match board2 {
+            None if board.is_empty() => None,
+            None => Some(Engine::street_key(board, base.clone(), &r.chain, runouts)),
+            Some(b2) if board.is_empty() && b2.is_empty() => None,
+            Some(b2) if board.len() >= 3 && b2.len() >= 3 => Some(RankKey::new(&[board, b2], runouts, base.clone())),
+            Some(_) => return Err(Error::Ranks),
+        };
+        let list = match &key {
+            Some(k) => self.rank(k, progress)?,
+            None => self.preflop.clone().ok_or(Error::Ranks)?,
+        };
+        let n = list.len();
+        let i0 = (lo / 100.0 * n as f64) as u32;
+        let i1 = ((hi / 100.0 * n as f64) as u32).min(n).max(i0 + 1);
+        // with no board the preflop filters are applied here; with one they
+        // already shaped the ranking and only the board filter is left
+        let made = r.made.as_ref().filter(|_| key.is_some());
+        if made.is_none() && (key.is_some() || r.pre.is_none() && r.start.is_none()) {
+            return Ok(HandList::Slice(list, i0 as usize, i1 as usize));
         }
 
-        let need = 5 - board.len();
-        let need2 = if db { 5 - board2.len() } else { 0 };
-        if avail.len() < need + need2 + 5 * (nrand + nrange) {
-            return Err(Error::Deck);
+        let boards: Vec<Vec<usize>> = match (&key, board2) {
+            (None, _) => vec![],
+            (_, None) => vec![board.to_vec()],
+            (_, Some(b2)) => vec![board.to_vec(), b2.to_vec()],
+        };
+        let lk: ListKey = (key, (lo, hi), base, made.cloned(), boards);
+        if let Some(i) = self.filtered.iter().position(|(k, _)| *k == lk) {
+            let hit = self.filtered.remove(i);
+            let v = hit.1.clone();
+            self.filtered.push(hit);
+            return Ok(v);
         }
-        let combos = choose64(avail.len() as i64, need as i64) * choose64((avail.len() - need) as i64, need2 as i64);
-        let exact = nrand == 0 && nrange == 0 && combos > 0 && combos <= max_enum;
+        let ctx: Vec<BoardCtx> = lk.4.iter().map(|b| BoardCtx::new(b)).collect();
+        let slice = &list.cards[i0 as usize..i1 as usize];
+        let mut keep = vec![false; slice.len()];
+        par_each(&mut keep, self.threads, &|i, k: &mut bool| {
+            let h = &slice[i];
+            *k = match &lk.3 {
+                Some(x) => ctx.iter().any(|b| x.matches_on(h, b)),
+                None => {
+                    r.start.as_ref().is_none_or(|x| x.matches_hole(h))
+                        && r.pre.is_none_or(|(a, b)| {
+                            let pct = ((i0 as usize + i) as f64 + 0.5) * 100.0 / n as f64;
+                            pct >= a && pct < b
+                        })
+                }
+            };
+        });
+        let picked: Vec<[u8; 5]> = slice.iter().zip(&keep).filter(|(_, &k)| k).map(|(h, _)| *h).collect();
+        if picked.is_empty() {
+            return Err(Error::NoHands);
+        }
+        let v = HandList::Picked(Arc::new(picked));
+        if self.filtered.len() >= crate::CACHE_MAX {
+            self.filtered.remove(0);
+        }
+        self.filtered.push((lk, v.clone()));
+        Ok(v)
+    }
+
+    /// the ranking behind a range on one board, before its band and board
+    /// filter: the hands that got there, weakest first
+    pub(crate) fn range_ranking(&mut self, r: &RangeSpec, board: &[usize], progress: Progress) -> Result<Arc<RankList>> {
+        let key = Engine::street_key(board, r.base(), &r.chain, self.flop_runouts.max(1));
+        self.rank(&key, progress)
+    }
+
+    /// hands of a range that the known cards leave possible
+    fn count_possible(&self, hands: &[[u8; 5]], used: u64) -> u32 {
+        let nt = self.threads.clamp(1, 64);
+        let mut n = vec![0u32; nt];
+        par_each(&mut n, nt, &|k, n: &mut u32| {
+            *n = hands[hands.len() * k / nt..hands.len() * (k + 1) / nt].iter().filter(|h| mask_of(h) & used == 0).count() as u32;
+        });
+        n.iter().sum()
+    }
+
+    /// Run a prepared request: exact when every hand is known and there are
+    /// at most `max_enum` runouts, else `trials` Monte Carlo trials.
+    pub(crate) fn simulate(&self, st: &Setup, trials: u64, max_enum: u64, seed: u64) -> Result<EquityResult> {
+        let (np, db) = (st.np, st.db);
+        let t = tables();
+        let (need, need2) = st.runouts();
+        let n_avail = st.avail.len();
+        let combos = choose64(n_avail as i64, need as i64) * choose64((n_avail - need) as i64, need2 as i64);
+        let exact = st.nrand == 0 && st.nrange == 0 && combos > 0 && combos <= max_enum;
         if !exact && trials == 0 {
             return Err(Error::Trials);
+        }
+        let mut possible = vec![None; np];
+        for p in 0..np {
+            if st.ptype[p] == PType::Range {
+                let n = self.count_possible(st.rtab[p], st.base_used);
+                if n == 0 {
+                    return Err(Error::Range);
+                }
+                possible[p] = Some(n);
+            }
         }
 
         // fixed hands scored against many boards get their own tables
         let nboards = (if exact { combos } else { trials }) * if db { 2 } else { 1 };
         let ptabs: Vec<Option<PTab>> = (0..np)
-            .map(|p| (ptype[p] == PType::Fixed && nboards >= PTAB_MIN_BOARDS).then(|| t.ptab(&oh[p])))
+            .map(|p| (st.ptype[p] == PType::Fixed && nboards >= PTAB_MIN_BOARDS).then(|| t.ptab(&st.oh[p])))
             .collect();
-        let mut pt: [Option<&PTab>; MAX_PLAYERS] = [None; MAX_PLAYERS];
+        let mut st = st.clone();
         for p in 0..np {
-            pt[p] = ptabs[p].as_ref();
+            st.pt[p] = ptabs[p].as_ref();
         }
-
-        let st = Setup {
-            np,
-            nboard: board.len(),
-            bcard,
-            db,
-            nboard2: if db { board2.len() } else { 0 },
-            bcard2,
-            oh,
-            pt,
-            ptype,
-            rlo,
-            rhi,
-            rtab,
-            nrand,
-            nrange,
-            avail,
-            base_used: used,
-        };
         let cancel = &*self.cancel;
 
         let units = if exact { combos } else { trials };
@@ -736,7 +997,7 @@ impl Engine {
         }
         let n = tot.trials as f64;
         let u = if db { SHARE_U2 } else { SHARE_U1 } as f64;
-        let mut out = EquityResult { samples: tot.trials, exact, ..Default::default() };
+        let mut out = EquityResult { samples: tot.trials, exact, combos: possible, ..Default::default() };
         for p in 0..np {
             let eq = tot.sum[p] as f64 / (u * n);
             let var = (tot.sum2[p] as f64 / (u * u * n) - eq * eq).max(0.0);

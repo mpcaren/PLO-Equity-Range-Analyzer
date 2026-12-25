@@ -15,12 +15,31 @@
 //!
 //! A player SPEC is five cards (`AhAdKcKd7c`), `random`, or a percentile
 //! band `lo-hi`, optionally chained street by street: `0-50>0-60>40-100`.
+//!
+//! The Rust engine adds, on top of the C API:
+//!
+//! ```text
+//! /api/nextcard      players=..&board=..&dead=..&trials=N&seed=N
+//!                    -> each player's equity for every next card
+//! /api/distribution  players=..&board=..&board2=..&double=0/1&dead=..
+//!                    &hands=N&trials=N&seed=N
+//!                    -> how each player's equity spreads over their hands
+//! ```
+//!
+//! - Filters around a band: `[60-100;AA:ds]40-100{set,nfd}` is a range
+//!   dealt from the top 40% preflop that are double-suited aces, then the
+//!   top 60% of those on this board, then only sets and nut flush draws.
+//!   Either half of the bracket may be left out: `[60-100]..`, `[;AA:ds]..`.
+//!   See [`crate::handtypes`] for the hand types.
+//! - `runouts=N` ranks flops over N runouts (1176 = all of them, exact).
+//! - `/api/sprquiz` takes `pre=lo-hi`, the preflop band everyone plays.
 
 use std::fmt::Write as _;
 
-use crate::cards::{cards_str, hand_str_sorted, CATEGORY_NAMES};
+use crate::cards::{card_str, cards_str, hand_str_sorted, CATEGORY_NAMES};
+use crate::handtypes::{HandExpr, Scope};
 use crate::rng::splitmix64;
-use crate::{spr, Engine, Error, Player, CHAIN_MAX, MAX_PLAYERS};
+use crate::{spr, Engine, Error, Player, RangeSpec, CHAIN_MAX, FLOP_RUNOUTS, MAX_PLAYERS};
 
 /// progress for slow steps: (what, done, total)
 pub type ApiProgress<'a> = &'a mut dyn FnMut(&str, u32, u32);
@@ -39,6 +58,8 @@ impl Default for Presets {
 /// `{"error":..}`, or 404) and the JSON body. A cancelled request returns
 /// `Err(Error::Cancelled)`.
 pub fn call(engine: &mut Engine, presets: &Presets, endpoint: &str, query: &str, progress: ApiProgress) -> Result<(u16, String), Error> {
+    let runouts = qnum(query, "runouts", 100.0) as usize;
+    engine.flop_runouts = runouts.clamp(1, FLOP_RUNOUTS);
     let r = match endpoint {
         "/api/equity" => api_equity(engine, query, progress),
         "/api/lookup" => api_lookup(engine, query, progress),
@@ -46,6 +67,8 @@ pub fn call(engine: &mut Engine, presets: &Presets, endpoint: &str, query: &str,
         "/api/findeq" => api_findeq(engine, query, progress),
         "/api/random" => api_random(query),
         "/api/sprquiz" => api_sprquiz(engine, query, progress),
+        "/api/nextcard" => api_nextcard(engine, query, progress),
+        "/api/distribution" => api_distribution(engine, query, progress),
         "/api/status" => Ok(api_status(engine, presets)),
         _ => return Ok((404, r#"{"error":"no such api"}"#.into())),
     };
@@ -59,6 +82,7 @@ pub fn call(engine: &mut Engine, presets: &Presets, endpoint: &str, query: &str,
 enum ApiErr {
     Engine(Error),
     Msg(&'static str),
+    Text(String),
 }
 
 impl From<Error> for ApiErr {
@@ -72,6 +96,7 @@ impl ApiErr {
         match self {
             ApiErr::Engine(e) => e.message().to_string(),
             ApiErr::Msg(m) => m.to_string(),
+            ApiErr::Text(m) => m.clone(),
         }
     }
 }
@@ -153,22 +178,84 @@ fn parse_band(s: &str) -> Option<(f64, f64)> {
     Some((lo, hi))
 }
 
-/// player spec: five cards, `random` / `*`, or `lo-hi[>lo-hi..]`
+/// player spec: five cards, `random` / `*`, or a range
+/// `[pre;start]lo-hi[>lo-hi..]{made}` (see the module docs)
 pub fn parse_player(s: &str) -> Option<Player> {
+    parse_player_spec(s).ok()
+}
+
+/// [`parse_player`] with a reason when the text is not a player
+pub fn parse_player_spec(s: &str) -> Result<Player, String> {
+    let bad = || "cannot parse a player spec".to_string();
+    let s = s.trim();
     if s.eq_ignore_ascii_case("random") || s == "*" {
-        return Some(Player::Random);
+        return Ok(Player::Random);
     }
-    if s.as_bytes().first()?.is_ascii_digit() && s.contains('-') {
-        let bands: Vec<(f64, f64)> = s.split('>').map(parse_band).collect::<Option<_>>()?;
-        if bands.len() > CHAIN_MAX + 1 {
-            return None;
+    if !(s.starts_with('[') || s.starts_with(|c: char| c.is_ascii_digit()) && s.contains('-')) {
+        let c = crate::cards::parse_cards(s, 5).ok_or_else(bad)?;
+        return Ok(Player::Fixed(c.try_into().map_err(|_| bad())?));
+    }
+    let (mut pre, mut start) = (None, None);
+    let mut rest = s;
+    if let Some(r) = s.strip_prefix('[') {
+        let (inner, tail) = r.split_once(']').ok_or_else(bad)?;
+        let (band, expr) = inner.split_once(';').unwrap_or((inner, ""));
+        if !band.trim().is_empty() {
+            pre = Some(parse_band(band.trim()).ok_or_else(bad)?);
         }
-        let (&(lo, hi), chain) = bands.split_last()?;
-        return Some(Player::Range { lo, hi, chain: chain.to_vec() });
+        start = HandExpr::parse(expr, Scope::Start)?;
+        rest = tail.trim();
     }
-    let c = crate::cards::parse_cards(s, 5)?;
-    let c: [usize; 5] = c.try_into().ok()?;
-    Some(Player::Fixed(c))
+    let mut made = None;
+    if let Some((head, tail)) = rest.split_once('{') {
+        made = HandExpr::parse(tail.strip_suffix('}').ok_or_else(bad)?, Scope::Board)?;
+        rest = head.trim();
+    }
+    let bands: Vec<(f64, f64)> = rest.split('>').map(parse_band).collect::<Option<_>>().ok_or_else(bad)?;
+    if bands.len() > CHAIN_MAX + 1 {
+        return Err(bad());
+    }
+    let (&(lo, hi), chain) = bands.split_last().ok_or_else(bad)?;
+    Ok(Player::Range(RangeSpec { lo, hi, chain: chain.to_vec(), pre, start, made }))
+}
+
+/// split a list of player specs at commas outside brackets and braces
+fn split_players(s: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut from) = (Vec::new(), 0i32, 0);
+    for (i, c) in s.char_indices() {
+        match c {
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth -= 1,
+            ',' if depth <= 0 => {
+                out.push(&s[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[from..]);
+    out.retain(|t| !t.trim().is_empty());
+    out
+}
+
+fn players_param(q: &str) -> Result<Vec<Player>, ApiErr> {
+    let spec = qget(q, "players").unwrap_or_default();
+    if spec.is_empty() {
+        return Err(ApiErr::Msg("players parameter required"));
+    }
+    let toks = split_players(&spec);
+    if toks.len() > MAX_PLAYERS {
+        return Err(ApiErr::Msg("too many players"));
+    }
+    toks.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            parse_player_spec(t).map_err(|e| match &e[..] {
+                "cannot parse a player spec" => ApiErr::Text(e),
+                _ => ApiErr::Text(format!("player {}: {e}", i + 1)),
+            })
+        })
+        .collect()
 }
 
 /* ---------------- JSON helpers ---------------- */
@@ -220,27 +307,17 @@ fn street_label(n: usize) -> &'static str {
 
 fn build_single(e: &mut Engine, board: &[usize], progress: ApiProgress) -> Result<(), Error> {
     let what = street_label(board.len());
-    e.board_ranks_build(board, 100, &mut |d, t| progress(what, d, t))
+    e.board_ranks_build(board, 0, &mut |d, t| progress(what, d, t))
 }
 
 fn build_double(e: &mut Engine, b1: &[usize], b2: &[usize], progress: ApiProgress) -> Result<(), Error> {
-    e.board_ranks_build2(b1, b2, 100, &mut |d, t| progress("two-board ranking", d, t))
+    e.board_ranks_build2(b1, b2, 0, &mut |d, t| progress("two-board ranking", d, t))
 }
 
 /* ---------------- handlers ---------------- */
 
 fn api_equity(e: &mut Engine, q: &str, progress: ApiProgress) -> R {
-    let pspec = qget(q, "players").unwrap_or_default();
-    if pspec.is_empty() {
-        return Err(ApiErr::Msg("players parameter required"));
-    }
-    let mut players = Vec::new();
-    for tok in pspec.split(',').filter(|t| !t.is_empty()) {
-        if players.len() >= MAX_PLAYERS {
-            return Err(ApiErr::Msg("too many players"));
-        }
-        players.push(parse_player(tok).ok_or(ApiErr::Msg("cannot parse a player spec"))?);
-    }
+    let players = players_param(q)?;
     let board = cards_param(q, "board", 5)?;
     let board2 = cards_param(q, "board2", 5)?;
     let dead = cards_param(q, "dead", 40)?;
@@ -266,8 +343,9 @@ fn api_equity(e: &mut Engine, q: &str, progress: ApiProgress) -> R {
         }
     }
 
+    let prep = e.prepare(&players, &board, dbl.then_some(&board2[..]), &dead, &mut |d, t| progress("ranking the range", d, t))?;
     let t0 = std::time::Instant::now();
-    let r = e.equity(&players, &board, dbl.then_some(&board2[..]), &dead, trials, maxen, seed)?;
+    let r = e.simulate(&prep.setup()?, trials, maxen, seed)?;
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let mut s = format!(
@@ -311,8 +389,69 @@ fn api_equity(e: &mut Engine, q: &str, progress: ApiProgress) -> R {
             pc.map(|v| format!("{v:.1}")).unwrap_or_else(|| "null".into())
         })
         .collect();
-    let _ = write!(s, ",\"pct\":[{}]}}", pct.join(","));
+    let _ = write!(s, ",\"pct\":[{}]", pct.join(","));
+    // hands left in each range
+    let combos: Vec<String> = r.combos.iter().map(|c| c.map_or("null".into(), |n| n.to_string())).collect();
+    let _ = write!(s, ",\"combos\":[{}]}}", combos.join(","));
     Ok(s)
+}
+
+fn seed_param(q: &str) -> u64 {
+    match qnum(q, "seed", 0.0) as u64 {
+        0 => fresh_seed(),
+        s => s,
+    }
+}
+
+fn api_nextcard(e: &mut Engine, q: &str, progress: ApiProgress) -> R {
+    let players = players_param(q)?;
+    let board = cards_param(q, "board", 5)?;
+    let dead = cards_param(q, "dead", 40)?;
+    if !matches!(board.len(), 3 | 4) {
+        return Err(ApiErr::Msg("the next card needs a flop or a turn"));
+    }
+    let trials = qnum(q, "trials", 2_000_000.0) as u64;
+    let v = e.next_cards(&players, &board, &dead, trials, seed_param(q), &mut |d, t| progress("next cards", d, t))?;
+    let exact = v.iter().flat_map(|c| &c.result).all(|r| r.exact);
+    let cards: Vec<String> = v
+        .iter()
+        .map(|c| {
+            let eq = c.result.as_ref().map_or("null".into(), |r| arr(&r.equity, 100.0));
+            format!("{{\"card\":\"{}\",\"equity\":{eq}}}", card_str(c.card))
+        })
+        .collect();
+    Ok(format!("{{\"exact\":{exact},\"cards\":[{}]}}", cards.join(",")))
+}
+
+/// curves have 101 points: equity at 0%, 1%, .. 100% of the way down from
+/// the best hand; `shares` is the part of the hands with at least 80%,
+/// 60-80%, 40-60%, 20-40% and under 20% equity
+fn api_distribution(e: &mut Engine, q: &str, progress: ApiProgress) -> R {
+    let players = players_param(q)?;
+    let board = cards_param(q, "board", 5)?;
+    let board2 = cards_param(q, "board2", 5)?;
+    let dead = cards_param(q, "dead", 40)?;
+    let dbl = qnum(q, "double", 0.0) as i64 != 0 || !board2.is_empty();
+    let hands = (qnum(q, "hands", 500.0) as usize).clamp(1, 20_000);
+    let trials = qnum(q, "trials", 3000.0) as u64;
+    let v = e.equity_distribution(&players, &board, dbl.then_some(&board2[..]), &dead, hands, trials, seed_param(q), &mut |d, t| {
+        progress("equity graph", d, t)
+    })?;
+    let rows: Vec<String> = v
+        .iter()
+        .map(|d| {
+            let curve: Vec<f64> = (0..=100).map(|i| d.at(i as f64 / 100.0)).collect();
+            let shares = [d.share(0.8, 2.0), d.share(0.6, 0.8), d.share(0.4, 0.6), d.share(0.2, 0.4), d.share(-1.0, 0.2)];
+            format!(
+                "{{\"hands\":{},\"mean\":{:.3},\"curve\":{},\"shares\":{}}}",
+                d.equities.len(),
+                d.mean() * 100.0,
+                arr(&curve, 100.0),
+                arr(&shares, 100.0)
+            )
+        })
+        .collect();
+    Ok(format!("{{\"players\":[{}]}}", rows.join(",")))
 }
 
 fn api_lookup(e: &mut Engine, q: &str, progress: ApiProgress) -> R {
@@ -443,7 +582,14 @@ fn api_sprquiz(e: &mut Engine, q: &str, progress: ApiProgress) -> R {
         return Err(ApiErr::Msg("bad spr/opp/pot"));
     }
     let nopp = nopp as usize;
-    build_single(e, &board, progress)?;
+    // everyone's hands come from this preflop band
+    let pre = match qget(q, "pre").filter(|s| !s.is_empty()) {
+        Some(s) => Some(parse_band(&s).ok_or(ApiErr::Msg("bad preflop band"))?),
+        None => None,
+    };
+    let what = street_label(board.len());
+    let mut villain = RangeSpec { pre: pre.filter(|&b| b != (0.0, 100.0)), ..RangeSpec::band(0.0, 100.0) };
+    let ranking = e.range_ranking(&villain, &board, &mut |d, t| progress(what, d, t))?;
 
     let eqn = spr::eq_needed(sprv, nopp + 1);
     let mdf = spr::mdf(sprv);
@@ -455,8 +601,9 @@ fn api_sprquiz(e: &mut Engine, q: &str, progress: ApiProgress) -> R {
     let mut widened = false;
     let (mut lo, mut hi, mut best_gap) = (0.0, 100.0, 1e9);
     let mut best = [0usize; 5];
-    let eval = |e: &mut Engine, hand: [usize; 5], tlo: &mut f64, widened: &mut bool, trials: u64, seed: u64| loop {
-        match e.spr_row_eval(hand, &board, *tlo, thi, nopp, pot, sprv, trials, seed) {
+    let mut eval = |e: &mut Engine, hand: [usize; 5], tlo: &mut f64, widened: &mut bool, trials: u64, seed: u64| loop {
+        (villain.lo, villain.hi) = (*tlo, thi);
+        match e.spr_row_vs(hand, &board, &villain, nopp, pot, sprv, trials, seed) {
             Err(Error::Range) if *tlo > 1e-9 => {
                 *tlo = (*tlo - 5.0).max(0.0);
                 *widened = true;
@@ -466,7 +613,7 @@ fn api_sprquiz(e: &mut Engine, q: &str, progress: ApiProgress) -> R {
     };
     for it in 0..12u64 {
         let mid = (lo + hi) * 0.5;
-        let hand = e.percentile_hand_on(mid, &board)?;
+        let hand = ranking.hand_at(mid);
         let row = eval(e, hand, &mut tlo, &mut widened, trials, 777 + it)?;
         let gap = (row.hero_eq - target).abs();
         if gap < best_gap {

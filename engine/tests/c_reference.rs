@@ -110,12 +110,13 @@ fn to_c(p: &Player) -> CPlayer {
             c.cards = h.map(|x| x as c_int);
         }
         Player::Random => c.ty = 1,
-        Player::Range { lo, hi, chain } => {
+        Player::Range(r) => {
+            assert!(r.pre.is_none() && r.start.is_none() && r.made.is_none(), "not in the C engine");
             c.ty = 2;
-            c.lo = *lo;
-            c.hi = *hi;
-            c.chain_n = chain.len() as c_int;
-            for (i, &(l, h)) in chain.iter().enumerate() {
+            c.lo = r.lo;
+            c.hi = r.hi;
+            c.chain_n = r.chain.len() as c_int;
+            for (i, &(l, h)) in r.chain.iter().enumerate() {
                 c.chain_lo[i] = l;
                 c.chain_hi[i] = h;
             }
@@ -233,6 +234,12 @@ fn equity_matches_c() {
         Case { players: &["AhAdKcKd7c", "70-100"], board: "Kh7d2s", board2: None, dead: "", trials: 200_000, max_enum: m, seed: 11 },
         Case { players: &["AhAdKcKd7c", "0-50>40-100", "20-90"], board: "Kh7d2s9c", board2: None, dead: "", trials: 150_000, max_enum: m, seed: 12 },
         Case { players: &["QsQhJsJh2c", "0-50>0-60>40-100"], board: "Kh7d2s9c3h", board2: None, dead: "", trials: 150_000, max_enum: m, seed: 13 },
+        // the same four cards with another flop is another chained range
+        Case { players: &["AhAdKcKd7c", "0-50>40-100", "20-90"], board: "9c7d2sKh", board2: None, dead: "", trials: 150_000, max_enum: m, seed: 12 },
+        // two and more ranges: how clashing hands are redrawn
+        Case { players: &["90-100", "80-100"], board: "Kh7d2s", board2: None, dead: "", trials: 150_000, max_enum: m, seed: 14 },
+        Case { players: &["90-100", "80-100", "random", "0-60", "50-100"], board: "Kh7d2s", board2: None, dead: "", trials: 150_000, max_enum: m, seed: 15 },
+        Case { players: &["95-100", "95-100", "95-100"], board: "Jh8d2s9c4d", board2: None, dead: "", trials: 150_000, max_enum: m, seed: 16 },
         // double board: exact, MC with random players, ranges on both flops
         Case { players: &["AhAdKcKd7c", "9s8s7d6h5c"], board: "QhJc2s3d", board2: Some("Tc9d4h5s"), dead: "", trials: 0, max_enum: m, seed: 1 },
         Case { players: &["AhAdKcKd7c", "random", "random"], board: "QhJc2s", board2: Some("Tc9d4h"), dead: "", trials: 150_000, max_enum: m, seed: 5 },

@@ -8,18 +8,24 @@
 //! C(5,2) x C(5,3) = 100 combinations (evaluated through rank-multiset
 //! tables, see [`eval`]).
 //!
-//! [`Engine`] owns the caches the C library kept in globals (preflop rank
-//! table, board-conditional rankings, per-player chain rankings). Methods
-//! that can run long accept a progress callback and stop early with
-//! [`Error::Cancelled`] once [`Engine::cancel_flag`] is set.
+//! [`Engine`] owns the caches the C library kept in globals (the preflop
+//! rank table and recent board rankings). Methods that can run long accept
+//! a progress callback and stop early with [`Error::Cancelled`] once
+//! [`Engine::cancel_flag`] is set.
+//!
+//! Beyond the C engine: ranges can be narrowed by a preflop band and by
+//! hand categories ([`RangeSpec`], [`handtypes`]), and there is next-card
+//! and equity-distribution analysis ([`analysis`]).
 
 // index loops intentionally mirror the C engine line for line
 #![allow(clippy::needless_range_loop)]
 
+pub mod analysis;
 pub mod api;
 pub mod cards;
 pub mod eval;
 mod equity;
+pub mod handtypes;
 pub mod rng;
 pub mod spr;
 
@@ -30,12 +36,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use equity::{EquityResult, Player};
+pub use equity::{EquityResult, Player, RangeSpec};
 use eval::{sort_small, tables, OHand, NRS};
+use handtypes::HandExpr;
 use rng::{splitmix64, Rng};
 
 pub const MAX_PLAYERS: usize = 6;
 pub const CHAIN_MAX: usize = 2;
+/// runouts of a flop, C(49,2): ranking over all of them is exact
+pub const FLOP_RUNOUTS: usize = 1176;
+/// rankings kept for reuse (about 20 MB each)
+const CACHE_MAX: usize = 10;
 /// number of 5-card holdings, C(52,5)
 pub const NCOMBO: usize = 2_598_960;
 const RANK_MAGIC: &[u8; 8] = b"PLO5RNK1";
@@ -55,6 +66,8 @@ pub enum Error {
     Io,
     Range,
     Cancelled,
+    /// a range's filters leave no hand at all (Rust engine only)
+    NoHands,
 }
 
 impl Error {
@@ -71,6 +84,7 @@ impl Error {
             Error::Io => -9,
             Error::Range => -10,
             Error::Cancelled => -11,
+            Error::NoHands => -12,
         }
     }
 
@@ -86,6 +100,7 @@ impl Error {
             Error::Io => "cannot read/write rank file",
             Error::Range => "range cannot be dealt with these dead cards",
             Error::Cancelled => "cancelled",
+            Error::NoHands => "no hand fits this range and its filters",
             Error::Arg => "invalid arguments",
         }
     }
@@ -146,20 +161,63 @@ impl RankList {
     }
 }
 
-struct ChainSlot {
-    board: Vec<usize>, // sorted
-    lo: Vec<f64>,
-    hi: Vec<f64>,
-    list: RankList,
+/// Which holdings start out in a ranking: everything, or only those in a
+/// band of the preflop table and / or of a starting-hand type.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Base {
+    pre: Option<(f64, f64)>,
+    start: Option<HandExpr>,
 }
+
+impl Base {
+    fn is_all(&self) -> bool {
+        self.pre.is_none() && self.start.is_none()
+    }
+}
+
+/// Everything a ranking depends on.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RankKey {
+    /// one board, or two for the combined distribution; each sorted, and
+    /// the pair in a fixed order
+    boards: Vec<Vec<usize>>,
+    /// runouts sampled per flop (0 when no flop is involved)
+    runouts: usize,
+    base: Base,
+    /// the previous street's ranking and the band of it that continues
+    parent: Option<Box<(RankKey, f64, f64)>>,
+}
+
+impl RankKey {
+    fn new(boards: &[&[usize]], runouts: usize, base: Base) -> RankKey {
+        let mut b: Vec<Vec<usize>> = boards.iter().map(|b| sorted(b)).collect();
+        b.sort();
+        let flop = b.iter().any(|b| b.len() == 3);
+        RankKey { runouts: if flop { runouts.min(FLOP_RUNOUTS) } else { 0 }, boards: b, base, parent: None }
+    }
+
+    /// the plain, unfiltered ranking of these boards, whatever its runouts
+    fn is_plain(&self, boards: &[&[usize]]) -> bool {
+        let want = RankKey::new(boards, 0, Base::default());
+        self.boards == want.boards && self.base.is_all() && self.parent.is_none()
+    }
+}
+
+/// which holdings take part in a ranking
+type Filter<'a> = &'a (dyn Fn(&[u8; 5]) -> bool + Sync);
 
 /// The engine and its ranking caches.
 pub struct Engine {
     pub threads: usize,
-    preflop: Option<RankList>,
-    bt: Option<(Vec<usize>, RankList)>,
-    bt2: Option<(Vec<usize>, Vec<usize>, RankList)>,
-    chain: [Option<ChainSlot>; MAX_PLAYERS],
+    /// runouts used to rank a flop when a call does not say: 100 like the C
+    /// engine, or [`FLOP_RUNOUTS`] for exact rankings
+    pub flop_runouts: usize,
+    preflop: Option<Arc<RankList>>,
+    /// recent rankings, most recently used last
+    ranked: Vec<(RankKey, Arc<RankList>)>,
+    /// recent hand lists of ranges with a board filter, likewise
+    pub(crate) filtered: Vec<(equity::ListKey, equity::HandList)>,
+    chain: [Option<Arc<RankList>>; MAX_PLAYERS],
     cancel: Arc<AtomicBool>,
 }
 
@@ -286,14 +344,6 @@ fn par_counting_sort(keys: &[u16], nkeys: usize, nt: usize, place: &(impl Fn(usi
     start
 }
 
-/// ancestor ranking used to restrict a later street's ranking to the
-/// ancestor's survivors (chained ranges)
-struct AncFilter<'a> {
-    list: &'a RankList,
-    lo: f64,
-    hi: f64,
-}
-
 impl Default for Engine {
     fn default() -> Self {
         Engine::new(0)
@@ -306,9 +356,10 @@ impl Engine {
         let _ = tables();
         Engine {
             threads: if threads == 0 { available_threads() } else { threads },
+            flop_runouts: 100,
             preflop: None,
-            bt: None,
-            bt2: None,
+            ranked: Vec::new(),
+            filtered: Vec::new(),
             chain: Default::default(),
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -332,7 +383,14 @@ impl Engine {
     }
 
     pub fn ranks(&self) -> Option<&RankList> {
-        self.preflop.as_ref()
+        self.preflop.as_deref()
+    }
+
+    fn set_ranks(&mut self, list: RankList) {
+        self.preflop = Some(Arc::new(list));
+        // rankings behind a preflop band were built from the old table
+        self.ranked.clear();
+        self.filtered.clear();
     }
 
     /// load a plo5rank.bin written by this engine or by the C tools
@@ -361,7 +419,7 @@ impl Engine {
         if of_colex.iter().any(|&r| r as usize >= NCOMBO) {
             return Err(Error::Io);
         }
-        self.preflop = Some(RankList { cards, of_colex });
+        self.set_ranks(RankList { cards, of_colex });
         Ok(())
     }
 
@@ -514,32 +572,84 @@ impl Engine {
             cards[pos as usize] = c.map(|x| x as u8);
             of_colex[cx] = pos;
         });
-        self.preflop = Some(RankList { cards, of_colex });
+        self.set_ranks(RankList { cards, of_colex });
         progress(nc as u32, nc as u32);
         Ok(())
     }
 
     /* ---------------- board-conditional rankings ---------------- */
 
-    /// Rank every holding on a flop/turn/river (cached for one board):
-    /// river by made-hand strength, turn by mean showdown percentile over
-    /// all rivers, flop over `flop_runouts` sampled runouts (default 100).
-    pub fn board_ranks_build(&mut self, board: &[usize], flop_runouts: usize, progress: Progress) -> Result<()> {
-        check_board(board, &mut 0)?;
-        let key = sorted(board);
-        if matches!(&self.bt, Some((b, _)) if *b == key) {
-            return Ok(());
+    /// The ranking for `key`, from the cache or built now.
+    pub(crate) fn rank(&mut self, key: &RankKey, progress: Progress) -> Result<Arc<RankList>> {
+        if let Some(i) = self.ranked.iter().position(|(k, _)| k == key) {
+            let hit = self.ranked.remove(i);
+            let list = hit.1.clone();
+            self.ranked.push(hit);
+            return Ok(list);
         }
-        let list = self.build_core(board, flop_runouts, progress, None)?;
-        self.bt = Some((key, list));
-        Ok(())
+        let t = tables();
+        let list = if let Some(p) = &key.parent {
+            let (lo, hi) = (p.1, p.2);
+            let prev = self.rank(&p.0, progress)?;
+            let n = prev.len() as f64;
+            let keep = |c: &[u8; 5]| {
+                let r = prev.of_colex[t.colex5(c.map(|x| x as usize)) as usize];
+                r != INVALID && {
+                    let pct = (r as f64 + 0.5) * 100.0 / n;
+                    pct >= lo && pct < hi
+                }
+            };
+            self.build(key, progress, Some(&keep))?
+        } else if key.base.is_all() {
+            self.build(key, progress, None)?
+        } else {
+            let pre = match key.base.pre {
+                Some(band) => Some((self.preflop.as_ref().ok_or(Error::Ranks)?, band)),
+                None => None,
+            };
+            let start = key.base.start.as_ref();
+            let keep = |c: &[u8; 5]| {
+                pre.as_ref().is_none_or(|(list, (lo, hi))| {
+                    let r = list.of_colex[t.colex5(c.map(|x| x as usize)) as usize];
+                    let pct = (r as f64 + 0.5) * 100.0 / NCOMBO as f64;
+                    pct >= *lo && pct < *hi
+                }) && start.is_none_or(|x| x.matches_hole(c))
+            };
+            self.build(key, progress, Some(&keep)).map_err(|e| if e == Error::Range { Error::NoHands } else { e })?
+        };
+        let list = Arc::new(list);
+        if self.ranked.len() >= CACHE_MAX {
+            self.ranked.remove(0);
+        }
+        self.ranked.push((key.clone(), list.clone()));
+        Ok(list)
     }
 
-    fn board_table(&self, board: &[usize]) -> Option<&RankList> {
-        match &self.bt {
-            Some((b, l)) if !board.is_empty() && *b == sorted(board) => Some(l),
-            _ => None,
+    fn build(&self, key: &RankKey, progress: Progress, keep: Option<Filter>) -> Result<RankList> {
+        match &key.boards[..] {
+            [b] => self.build_core(b, key.runouts, progress, keep),
+            [b1, b2] => self.build_two(b1, b2, key.runouts, progress, keep),
+            _ => Err(Error::Board),
         }
+    }
+
+    /// most recent cached plain ranking of these boards
+    fn plain(&self, boards: &[&[usize]]) -> Option<&RankList> {
+        self.ranked.iter().rev().find(|(k, _)| k.is_plain(boards)).map(|(_, l)| &**l)
+    }
+
+    fn runouts_or_default(&self, n: usize) -> usize {
+        if n == 0 { self.flop_runouts.max(1) } else { n }
+    }
+
+    /// Rank every holding on a flop/turn/river (recent boards are cached):
+    /// river by made-hand strength, turn by mean showdown percentile over
+    /// all rivers, flop over `flop_runouts` sampled runouts (0 = the
+    /// engine's default; [`FLOP_RUNOUTS`] = all of them, exact).
+    pub fn board_ranks_build(&mut self, board: &[usize], flop_runouts: usize, progress: Progress) -> Result<()> {
+        check_board(board, &mut 0)?;
+        let key = RankKey::new(&[board], self.runouts_or_default(flop_runouts), Base::default());
+        self.rank(&key, progress).map(|_| ())
     }
 
     /// the hand's percentile on `board` (or preflop with an empty board);
@@ -548,14 +658,14 @@ impl Engine {
         if board.is_empty() {
             return self.hand_percentile(cards);
         }
-        self.board_table(board)?.percentile(cards)
+        self.plain(&[board])?.percentile(cards)
     }
 
     pub fn percentile_hand_on(&self, pct: f64, board: &[usize]) -> Result<[usize; 5]> {
         if board.is_empty() {
             return self.percentile_hand(pct);
         }
-        Ok(self.board_table(board).ok_or(Error::Ranks)?.hand_at(pct))
+        Ok(self.plain(&[board]).ok_or(Error::Ranks)?.hand_at(pct))
     }
 
     /// Combined two-board distribution: holdings ranked by the sum of
@@ -564,44 +674,63 @@ impl Engine {
         let mut used = 0u64;
         check_board(b1, &mut used)?;
         check_board(b2, &mut used)?;
-        if self.board_table2(b1, b2).is_some() {
-            return Ok(());
-        }
+        let key = RankKey::new(&[b1, b2], self.runouts_or_default(flop_runouts), Base::default());
+        self.rank(&key, progress).map(|_| ())
+    }
+
+    fn build_two(&self, b1: &[usize], b2: &[usize], flop_runouts: usize, progress: Progress, keep: Option<Filter>) -> Result<RankList> {
         let t = tables();
-        let la = self.build_core(b1, flop_runouts, progress, None)?;
-        let lb = self.build_core(b2, flop_runouts, progress, None)?;
+        let used = b1.iter().chain(b2).fold(0u64, |m, &c| m | 1 << c);
+        let la = self.build_core(b1, flop_runouts, progress, keep)?;
+        let lb = self.build_core(b2, flop_runouts, progress, keep)?;
         let (na, nb) = (la.len() as f64, lb.len() as f64);
         let deck: Vec<usize> = (0..52).filter(|&c| used >> c & 1 == 0).collect();
         let mut hold: Vec<[u8; 5]> = Vec::new();
         let mut bs: Vec<(f32, u32)> = Vec::new();
         for_each_combo_of(&deck, |c5| {
             let cx = t.colex5(c5) as usize;
-            let pa = (la.of_colex[cx] as f64 + 0.5) / na;
-            let pb = (lb.of_colex[cx] as f64 + 0.5) / nb;
+            let (ra, rb) = (la.of_colex[cx], lb.of_colex[cx]);
+            if ra == INVALID || rb == INVALID {
+                return; // filtered out
+            }
+            let pa = (ra as f64 + 0.5) / na;
+            let pb = (rb as f64 + 0.5) / nb;
             bs.push(((pa + pb) as f32, hold.len() as u32));
             hold.push(c5.map(|x| x as u8));
         });
+        if bs.is_empty() {
+            return Err(Error::Range);
+        }
         drop(la);
         drop(lb);
-        let list = finish_ranking(&hold, bs, self.threads);
-        self.bt2 = Some((sorted(b1), sorted(b2), list));
-        Ok(())
-    }
-
-    fn board_table2(&self, b1: &[usize], b2: &[usize]) -> Option<&RankList> {
-        let (s1, s2) = (sorted(b1), sorted(b2));
-        match &self.bt2 {
-            Some((x1, x2, l)) if (*x1 == s1 && *x2 == s2) || (*x1 == s2 && *x2 == s1) => Some(l),
-            _ => None,
-        }
+        Ok(finish_ranking(&hold, bs, self.threads))
     }
 
     pub fn hand_percentile_2b(&self, cards: &[usize; 5], b1: &[usize], b2: &[usize]) -> Option<f64> {
-        self.board_table2(b1, b2)?.percentile(cards)
+        self.plain(&[b1, b2])?.percentile(cards)
     }
 
     pub fn percentile_hand_2b(&self, pct: f64, b1: &[usize], b2: &[usize]) -> Result<[usize; 5]> {
-        Ok(self.board_table2(b1, b2).ok_or(Error::Ranks)?.hand_at(pct))
+        Ok(self.plain(&[b1, b2]).ok_or(Error::Ranks)?.hand_at(pct))
+    }
+
+    /// The key of a ranking on `board` whose holdings came through `base`
+    /// and then through a band of each earlier street (`chain`: flop, turn).
+    /// Bands for the current street or later do not apply yet.
+    pub(crate) fn street_key(board: &[usize], base: Base, chain: &[(f64, f64)], runouts: usize) -> RankKey {
+        let mut parent = None;
+        for (i, &(lo, hi)) in chain.iter().enumerate() {
+            let n = 3 + i;
+            if n >= board.len() {
+                break;
+            }
+            let mut k = RankKey::new(&[&board[..n]], runouts, base.clone());
+            k.parent = parent;
+            parent = Some(Box::new((k, lo, hi)));
+        }
+        let mut key = RankKey::new(&[board], runouts, base);
+        key.parent = parent;
+        key
     }
 
     /// Ranking for a chained (street-narrowing) range in `slot`: survivors
@@ -611,45 +740,21 @@ impl Engine {
             return Err(Error::Arg);
         }
         check_board(board, &mut 0)?;
-        let key = sorted(board);
-        if let Some(s) = &self.chain[slot] {
-            let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9);
-            if s.board == key && same(&s.lo, lo) && same(&s.hi, hi) {
-                return Ok(());
-            }
-        }
-        const ANC_LEN: [usize; CHAIN_MAX] = [3, 4];
-        let mut stages: Vec<(usize, f64, f64)> = Vec::new();
-        for i in 0..lo.len() {
-            if ANC_LEN[i] >= board.len() {
-                break; // not an earlier street here
-            }
-            stages.push((ANC_LEN[i], lo[i], hi[i]));
-        }
-        let list = self.chain_core(board, board.len(), &stages, flop_runouts, progress)?;
-        self.chain[slot] = Some(ChainSlot { board: key, lo: lo.to_vec(), hi: hi.to_vec(), list });
+        let chain: Vec<(f64, f64)> = lo.iter().copied().zip(hi.iter().copied()).collect();
+        let key = Self::street_key(board, Base::default(), &chain, self.runouts_or_default(flop_runouts));
+        self.chain[slot] = Some(self.rank(&key, progress)?);
         Ok(())
     }
 
     pub fn chain_table(&self, slot: usize) -> Option<&RankList> {
-        self.chain.get(slot)?.as_ref().map(|s| &s.list)
+        self.chain.get(slot)?.as_deref()
     }
 
-    fn chain_core(&self, board: &[usize], nboard: usize, stages: &[(usize, f64, f64)], flop_runouts: usize, progress: Progress) -> Result<RankList> {
-        let Some((&(anb, alo, ahi), prev)) = stages.split_last() else {
-            return self.build_core(&board[..nboard], flop_runouts, progress, None);
-        };
-        let parent = self.chain_core(board, anb, prev, flop_runouts, progress)?;
-        let anc = AncFilter { list: &parent, lo: alo, hi: ahi };
-        self.build_core(&board[..nboard], flop_runouts, progress, Some(&anc))
-    }
-
-    /// core builder for one board; restricted to `anc`'s survivors if given
-    fn build_core(&self, board: &[usize], flop_runouts: usize, progress: Progress, anc: Option<&AncFilter>) -> Result<RankList> {
+    /// core builder for one board; restricted to the holdings `keep` accepts
+    fn build_core(&self, board: &[usize], flop_runouts: usize, progress: Progress, keep: Option<Filter>) -> Result<RankList> {
         let t = tables();
         let mut used = 0u64;
         check_board(board, &mut used)?;
-        let flop_runouts = if flop_runouts == 0 { 100 } else { flop_runouts };
         let deck: Vec<usize> = (0..52).filter(|&c| used >> c & 1 == 0).collect();
         let nd = deck.len();
 
@@ -684,16 +789,9 @@ impl Engine {
         }
 
         let alive_of = |hl: &[[u8; 5]]| -> Option<Vec<bool>> {
-            anc.map(|a| {
+            keep.map(|keep| {
                 let mut alive = vec![false; hl.len()];
-                let n = a.list.len() as f64;
-                par_each(&mut alive, self.threads, &|h, out: &mut bool| {
-                    let r = a.list.of_colex[t.colex5(hl[h].map(|x| x as usize)) as usize];
-                    *out = r != INVALID && {
-                        let pct = (r as f64 + 0.5) * 100.0 / n;
-                        pct >= a.lo && pct < a.hi
-                    };
-                });
+                par_each(&mut alive, self.threads, &|h, out: &mut bool| *out = keep(&hl[h]));
                 alive
             })
         };

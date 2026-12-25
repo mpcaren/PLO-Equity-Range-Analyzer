@@ -2011,7 +2011,7 @@ static int chain_build_core(const int *board, int nboard,
 typedef struct {
     int      valid;
     int      nboard;
-    int      board[5];               /* sorted */
+    int      board[5];               /* flop sorted, then turn, river */
     int      chain_n;
     double   chain_lo[PLO5_CHAIN_MAX], chain_hi[PLO5_CHAIN_MAX];
     uint32_t n;
@@ -2021,6 +2021,13 @@ typedef struct {
 
 static chain_slot_t g_chain[PLO5_MAX_PLAYERS];
 
+/* a chained ranking depends on which cards were the flop and which came
+ * later, so only the flop's own order is irrelevant */
+static void chain_board(int *b)
+{
+    sort_board(b, 3);
+}
+
 static int chain_match(int slot, const int *board, int nboard, int chain_n,
                        const double *lo, const double *hi)
 {
@@ -2028,7 +2035,7 @@ static int chain_match(int slot, const int *board, int nboard, int chain_n,
     if (!s->valid || s->nboard != nboard || s->chain_n != chain_n) return 0;
     int b[5];
     memcpy(b, board, (size_t)nboard * sizeof(int));
-    sort_board(b, nboard);
+    chain_board(b);
     if (memcmp(b, s->board, (size_t)nboard * sizeof(int)) != 0) return 0;
     for (int i = 0; i < chain_n; i++)
         if (fabs(s->chain_lo[i] - lo[i]) > 1e-9 ||
@@ -2081,7 +2088,7 @@ int plo5_chain_rank_build(int slot, const int *board, int nboard,
     s->n = n;
     s->nboard = nboard;
     memcpy(s->board, board, (size_t)nboard * sizeof(int));
-    sort_board(s->board, nboard);
+    chain_board(s->board);
     s->chain_n = chain_n;
     for (int i = 0; i < chain_n; i++) {
         s->chain_lo[i] = chain_lo[i];
@@ -2241,6 +2248,101 @@ static inline void score_board_db(const setup_t *st, const int bA[5],
     }
 }
 
+#define MAX_TRIES 100000   /* clashing draws in a row before giving up */
+/* with three or more ranges: trials between fresh deals, clashing draws
+ * allowed per hand, and fresh deals tried before giving up */
+#define RESTART   32
+#define REDRAWS   1000
+#define MAX_DEALS 200
+
+/* a hand of p's range clear of `avoid`, or NULL */
+static inline const uint8_t *draw_range(const setup_t *st, const uint8_t (*tab)[5],
+                                        int p, uint64_t avoid, rng_t *rng,
+                                        int *tries, int max, uint64_t *mask)
+{
+    uint32_t span = st->rhi[p] - st->rlo[p];
+    for (;;) {
+        const uint8_t *cd = tab[st->rlo[p] + rng_below(rng, span)];
+        uint64_t m = (1ull << cd[0]) | (1ull << cd[1]) | (1ull << cd[2]) |
+                     (1ull << cd[3]) | (1ull << cd[4]);
+        if (!(m & avoid)) { *mask = m; return cd; }
+        if (++*tries >= max) return NULL;
+    }
+}
+
+/* Deal every range player a hand, so that each legal combination of hands
+ * is equally likely. Redrawing only the later player when two hands share
+ * a card would favour the earlier player's hands.
+ *
+ * With one or two ranges, all are redrawn on a clash. With more that takes
+ * too long, so the hands `held` from the last trial are redrawn one player
+ * at a time around the others, which has the same long-run distribution;
+ * every RESTART trials they are dealt afresh. Returns 0 if no legal deal
+ * was found. */
+static int deal_ranges(const setup_t *st, const uint8_t (*tab[])[5],
+                       const int *rp, int nrp, rng_t *rng, uint64_t trial,
+                       uint64_t *held, ohand_t *rh, uint64_t *used_out)
+{
+    const uint8_t *c1, *c2;
+    uint64_t m1, m2, used = st->base_used;
+    int tries = 0;
+    if (nrp == 1) {
+        c1 = draw_range(st, tab[rp[0]], rp[0], used, rng, &tries, MAX_TRIES, &m1);
+        if (!c1) return 0;
+        ohand_make8(c1, &rh[rp[0]]);
+        *used_out = used | m1;
+        return 1;
+    }
+    if (nrp == 2) {
+        for (;;) {
+            c1 = draw_range(st, tab[rp[0]], rp[0], used, rng, &tries, MAX_TRIES, &m1);
+            if (!c1) return 0;
+            c2 = draw_range(st, tab[rp[1]], rp[1], used, rng, &tries, MAX_TRIES, &m2);
+            if (!c2) return 0;
+            if (!(m1 & m2)) break;
+            if (++tries >= MAX_TRIES) return 0;
+        }
+        ohand_make8(c1, &rh[rp[0]]);
+        ohand_make8(c2, &rh[rp[1]]);
+        *used_out = used | m1 | m2;
+        return 1;
+    }
+    int sweeps = 1;
+    if (trial % RESTART == 0) {
+        /* hands already dealt may leave a later player none: start over */
+        for (int deals = 0, q = 0; q < nrp; q++) {
+            if (q == 0) used = st->base_used;
+            tries = 0;
+            c1 = draw_range(st, tab[rp[q]], rp[q], used, rng, &tries, REDRAWS, &m1);
+            if (!c1) {
+                if (++deals >= MAX_DEALS) return 0;
+                q = -1;
+                continue;
+            }
+            ohand_make8(c1, &rh[rp[q]]);
+            held[q] = m1;
+            used |= m1;
+        }
+        sweeps = 2;
+    }
+    used = st->base_used;
+    for (int q = 0; q < nrp; q++) used |= held[q];
+    for (int s = 0; s < sweeps; s++)
+        for (int q = 0; q < nrp; q++) {
+            /* the hand held now is always possible, so keep it if nothing
+             * else turns up */
+            tries = 0;
+            c1 = draw_range(st, tab[rp[q]], rp[q], used & ~held[q], rng,
+                            &tries, REDRAWS, &m1);
+            if (!c1) continue;
+            ohand_make8(c1, &rh[rp[q]]);
+            used = (used & ~held[q]) | m1;
+            held[q] = m1;
+        }
+    *used_out = used;
+    return 1;
+}
+
 static void run_mc(worker_t *w)
 {
     const setup_t *st = w->st;
@@ -2281,9 +2383,8 @@ static void run_mc(worker_t *w)
         return;
     }
 
-    /* range players: sample their combo from the rank-table slice by
-     * rejection against already-used cards, then fill boards and random
-     * hands from the remaining deck (also by rejection) */
+    /* range players' hands from their rank-table slices, then boards and
+     * random hands from the remaining deck (by rejection) */
     const uint8_t (*tab[PLO5_MAX_PLAYERS])[5];
     int rp_list[PLO5_MAX_PLAYERS], nrp = 0;
     for (int p = 0; p < st->nplayers; p++) {
@@ -2294,25 +2395,12 @@ static void run_mc(worker_t *w)
                                     (const uint8_t (*)[5])g_rk_cards;
         rp_list[nrp++] = p;
     }
+    uint64_t held[PLO5_MAX_PLAYERS] = {0};
     for (uint64_t t = 0; t < w->trials; t++) {
-        uint64_t used = st->base_used;
-
-        for (int p = 0; p < st->nplayers; p++) {
-            if (st->ptype[p] != PLO5_P_RANGE) continue;
-            uint32_t span = st->rhi[p] - st->rlo[p];
-            int tries = 0;
-            for (;;) {
-                uint32_t ix = st->rlo[p] + rng_below(&rng, span);
-                const uint8_t *cd = tab[p][ix];
-                uint64_t m = (1ull << cd[0]) | (1ull << cd[1]) | (1ull << cd[2]) |
-                             (1ull << cd[3]) | (1ull << cd[4]);
-                if (!(m & used)) {
-                    used |= m;
-                    ohand_make8(cd, &rh[p]);
-                    break;
-                }
-                if (++tries >= 100000) { w->failed = 1; return; }
-            }
+        uint64_t used;
+        if (!deal_ranges(st, tab, rp_list, nrp, &rng, t, held, rh, &used)) {
+            w->failed = 1;
+            return;
         }
         for (int i = 0; i < need; i++) {
             for (;;) {
