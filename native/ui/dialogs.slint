@@ -1,0 +1,399 @@
+// Dialogs over the calculator: analysis (hand types, next card, equity
+// graph), saved ranges, and the list of hand types.
+
+import { ScrollView } from "std-widgets.slint";
+import { Data, Theme, Motion, Ease, HtRow } from "data.slint";
+import { IconKind } from "icons.slint";
+import { Suits, SuitShape } from "cards.slint";
+import { HtBar, IconBtn, Btn, Segmented, TextField, Spinner } from "widgets.slint";
+
+// A dimmed backdrop with a card on it. Takes the keyboard while open (so
+// typing does not reach the deck); Escape or a click outside closes it.
+component Modal inherits FocusScope {
+    in property <string> title;
+    in property <length> card-w: 940px;
+    callback close();
+    property <bool> on: false;
+    accessible-role: region;
+    accessible-label: title;
+    init => { self.focus(); }
+    key-pressed(e) => {
+        if (e.text == Key.Escape) { root.close(); }
+        // keep Tab working; everything else stops here
+        return e.text == Key.Tab || e.text == Key.Backtab ? reject : accept;
+    }
+    Timer { interval: 1ms; running: !root.on; triggered => { root.on = true; } }
+    Rectangle {
+        background: #030605a0;
+        opacity: root.on ? 1 : 0;
+        animate opacity { duration: Motion.fade; }
+        TouchArea { clicked => { root.close(); } }
+        Rectangle {
+            width: min(root.card-w, root.width - 60px);
+            height: min(card.preferred-height, root.height - 40px);
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2 + (root.on ? 0px : 24px);
+            animate y { duration: Motion.med; easing: Ease.spring; }
+            border-radius: 20px;
+            background: @linear-gradient(180deg, #17221d 0%, #111915 100%);
+            border-width: 1px;
+            border-color: Theme.line2;
+            drop-shadow-blur: 60px;
+            drop-shadow-color: #000000e0;
+            clip: true;
+            TouchArea { }  // swallow clicks inside the card
+            card := VerticalLayout {
+                padding: 22px;
+                spacing: 14px;
+                HorizontalLayout {
+                    Text { text: root.title; color: Theme.text; font-size: 16px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                    IconBtn { label: "Close"; icon: IconKind.x; clicked => { root.close(); } }
+                }
+                @children
+            }
+        }
+    }
+}
+
+component Note inherits Text {
+    color: Theme.text3;
+    font-size: 13px;
+    wrap: word-wrap;
+}
+
+/* ---------------- analysis ---------------- */
+
+component HandTypes inherits VerticalLayout {
+    spacing: 14px;
+    Note { text: "How often each player's best hand at showdown lands in each category, given the current board."; }
+    HorizontalLayout {
+        spacing: 14px;
+        alignment: start;
+        for name[i] in ["High Card", "Pair", "Two Pair", "Trips", "Straight", "Flush", "Full House", "Quads", "Straight Flush"]: HorizontalLayout {
+            spacing: 6px;
+            Rectangle { width: 10px; height: 10px; border-radius: 3px; background: Theme.cat-colors[i]; y: (parent.height - self.height) / 2; }
+            Text { text: name; color: Theme.text2; font-size: 11.5px; }
+        }
+    }
+    for board[b] in Data.ht-double ? 2 : 1: bsec := VerticalLayout {
+        spacing: 9px;
+        property <[HtRow]> rows: b == 0 ? Data.ht-rows : Data.ht-rows-b;
+        if Data.ht-double: Text { text: b == 0 ? "BOARD A" : "BOARD B"; color: Theme.text2; font-size: 12px; font-weight: 600; letter-spacing: 1px; }
+        for r in bsec.rows: HorizontalLayout {
+            spacing: 12px;
+            Text { text: r.who; color: r.color; font-size: 13px; font-weight: 700; width: 40px; vertical-alignment: center; }
+            HtBar { height: 24px; segs: r.segs; labels: true; horizontal-stretch: 1; }
+        }
+        // the numbers
+        HorizontalLayout {
+            padding-top: 6px;
+            Text { text: ""; width: 40px; }
+            for name in ["High", "Pair", "2 Pair", "Trips", "Straight", "Flush", "Full", "Quads", "St Flush"]: Text {
+                text: name; color: Theme.text3; font-size: 11.5px; font-weight: 600; horizontal-alignment: right; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
+            }
+        }
+        for r in bsec.rows: HorizontalLayout {
+            Text { text: r.who; color: r.color; font-size: 11.5px; font-weight: 700; width: 40px; }
+            for v in r.vals: Text { text: v; color: Theme.text2; font-size: 11.5px; horizontal-alignment: right; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; }
+        }
+    }
+}
+
+// every card that can come next, coloured by what it does to the equity
+component NextCards inherits VerticalLayout {
+    property <int> hot: -1;      // cell under the pointer
+    property <length> cw: 62px;
+    property <length> ch: 44px;
+    property <length> gap: 3px;
+    property <length> side: 26px;
+    spacing: 14px;
+    HorizontalLayout {
+        spacing: 16px;
+        Note {
+            text: "Equity once each card comes on the " + (Data.nboard == 3 ? "turn" : "river") + ". Ranges keep the hands they have now.";
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        Segmented {
+            width: Data.nplayers * 44px;
+            label: "Whose equity";
+            labels: Data.player-tabs;
+            current: Data.an-player;
+            font-size: 12px;
+            selected(i) => { Data.analysis-player(i); }
+        }
+    }
+    HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            width: root.side + 13 * root.cw + 12 * root.gap;
+            height: 20px + 4 * root.ch + 3 * root.gap;
+            for col in 13: Text {
+                x: root.side + col * (root.cw + root.gap);
+                y: 0;
+                width: root.cw;
+                height: 16px;
+                text: Suits.ranks[12 - col];
+                color: Theme.text2;
+                font-size: 12px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                accessible-role: none;
+            }
+            for row in 4: SuitShape {
+                x: 2px;
+                y: 20px + row * (root.ch + root.gap) + (root.ch - self.height) / 2;
+                width: 14px;
+                height: 14px;
+                suit: 3 - row;
+                // card inks are too dark on this background
+                color: row == 0 ? #dfe7e2 : row == 1 ? #ff6b7d : row == 2 ? (Theme.four-color ? #6ea8ff : #ff6b7d) : (Theme.four-color ? #45c98a : #dfe7e2);
+            }
+            for c[i] in Data.next-cells: Rectangle {
+                accessible-role: image;
+                accessible-label: Suits.name(c.card) + (c.out ? ": not possible" : ": " + c.eq.to-fixed(1) + " percent, " + (c.delta >= 0 ? "up " : "down ") + abs(c.delta).to-fixed(1));
+                x: root.side + mod(i, 13) * (root.cw + root.gap);
+                y: 20px + floor(i / 13) * (root.ch + root.gap);
+                width: root.cw;
+                height: root.ch;
+                border-radius: 6px;
+                background: c.out ? #ffffff06 : c.fill;
+                border-width: root.hot == i && !c.out ? 2px : 0px;
+                border-color: Theme.text;
+                Text {
+                    accessible-role: none;
+                    text: c.out ? "–" : c.eq.to-fixed(1);
+                    color: c.out ? #ffffff30 : c.ink;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                }
+                TouchArea {
+                    changed has-hover => {
+                        if (self.has-hover) { root.hot = i; } else if (root.hot == i) { root.hot = -1; }
+                    }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 14px;
+        Text {
+            property <bool> on: root.hot >= 0 && !Data.next-cells[root.hot].out;
+            text: on ? Suits.ranks[floor(Data.next-cells[root.hot].card / 4)] + " of " + Suits.suit-names[mod(Data.next-cells[root.hot].card, 4)] + ": "
+                    + Data.next-cells[root.hot].eq.to-fixed(1) + "% (" + (Data.next-cells[root.hot].delta >= 0 ? "+" : "−") + abs(Data.next-cells[root.hot].delta).to-fixed(1) + ")"
+                : Data.next-summary;
+            color: Theme.text2;
+            font-size: 13px;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+        // the colour scale
+        Text { text: "−" + Data.next-scale; color: Theme.text3; font-size: 11.5px; vertical-alignment: center; }
+        Rectangle {
+            width: 150px;
+            height: 10px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 5px;
+            background: @linear-gradient(90deg, #d9534f 0%, #2a3530 50%, #338ced 100%);
+        }
+        Text { text: "+" + Data.next-scale + " points vs " + Data.next-now.to-fixed(1) + "% now"; color: Theme.text3; font-size: 11.5px; vertical-alignment: center; }
+    }
+}
+
+component EquityGraph inherits VerticalLayout {
+    property <int> at: -1;       // percent of the way down, under the pointer
+    spacing: 12px;
+    Note { text: "Each player's hands lined up from best to worst, by their equity against everyone else. A flat line is a range of similar hands; a steep one has strong hands and weak ones."; }
+    HorizontalLayout {
+        spacing: 26px;
+        VerticalLayout {
+            spacing: 4px;
+            Rectangle {
+                width: 36px + Data.plot-w + 30px;
+                height: Data.plot-h + 12px;
+                accessible-role: image;
+                accessible-label: "Equity graph; the table beside it has the numbers";
+                for v[k] in [100, 75, 50, 25, 0]: Text {
+                    accessible-role: none;
+                    x: 0;
+                    y: 6px + k * Data.plot-h / 4 - self.height / 2;
+                    width: 30px;
+                    text: v + "%";
+                    color: Theme.text3;
+                    font-size: 11px;
+                    horizontal-alignment: right;
+                }
+                plot := Rectangle {
+                    x: 36px;
+                    y: 6px;
+                    width: Data.plot-w;
+                    height: Data.plot-h;
+                    for k in 5: Rectangle { y: k * parent.height / 4 - (k == 4 ? 1px : 0px); height: 1px; background: k == 4 ? #ffffff2e : #ffffff14; }
+                    for c in Data.curves: Path {
+                        width: Data.plot-w;
+                        height: Data.plot-h;
+                        viewbox-width: Data.plot-w / 1px;
+                        viewbox-height: Data.plot-h / 1px;
+                        stroke: c.color;
+                        stroke-width: 2px;
+                        stroke-line-cap: round;
+                        fill: transparent;
+                        commands: c.path;
+                    }
+                    if root.at >= 0: Rectangle { x: root.at * parent.width / 100; width: 1px; background: #ffffff5c; }
+                    for c in root.at >= 0 ? Data.curves : []: Rectangle {
+                        x: root.at * parent.width / 100 - 5px;
+                        y: (100 - c.vals[root.at]) * parent.height / 100 - 5px;
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: c.color;
+                        border-width: 2px;
+                        border-color: #141d19;
+                    }
+                    plot-ta := TouchArea {
+                        moved => { root.at = clamp(round(self.mouse-x / self.width * 100), 0, 100); }
+                        changed mouse-x => { if (self.has-hover) { root.at = clamp(round(self.mouse-x / self.width * 100), 0, 100); } }
+                        changed has-hover => { if (!self.has-hover) { root.at = -1; } }
+                    }
+                }
+                for c in Data.curves: Text {
+                    accessible-role: none;
+                    x: 36px + Data.plot-w + 7px;
+                    y: 6px + c.label-y - self.height / 2;
+                    text: c.who;
+                    color: Theme.text2;
+                    font-size: 11.5px;
+                    font-weight: 700;
+                }
+            }
+            HorizontalLayout {
+                padding-left: 36px;
+                padding-right: 30px;
+                Text { text: "best hands"; color: Theme.text3; font-size: 11px; }
+                Text { text: root.at >= 0 ? root.at + "% of the way down" : "half way down"; color: root.at >= 0 ? Theme.text2 : Theme.text3; font-size: 11px; horizontal-alignment: center; horizontal-stretch: 1; }
+                Text { text: "worst hands"; color: Theme.text3; font-size: 11px; }
+            }
+        }
+        VerticalLayout {
+            spacing: 10px;
+            alignment: start;
+            horizontal-stretch: 1;
+            Text { text: root.at >= 0 ? "EQUITY AT THIS POINT" : "AVERAGE EQUITY"; color: Theme.text2; font-size: 11px; font-weight: 600; letter-spacing: 1px; }
+            for c in Data.curves: HorizontalLayout {
+                spacing: 8px;
+                Rectangle { width: 14px; height: 3px; border-radius: 1.5px; background: c.color; y: (parent.height - self.height) / 2; }
+                Text { text: c.who; color: Theme.text2; font-size: 12px; font-weight: 700; width: 22px; }
+                Text { text: c.what; color: Theme.text3; font-size: 11.5px; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; min-width: 40px; }
+                Text { text: (root.at >= 0 ? c.vals[root.at] : c.mean).to-fixed(1) + "%"; color: Theme.text; font-size: 12.5px; font-weight: 700; }
+            }
+            Text { text: "SHARE OF HANDS WITH EQUITY OF"; color: Theme.text2; font-size: 11px; font-weight: 600; letter-spacing: 1px; }
+            HorizontalLayout {
+                Text { text: ""; width: 26px; }
+                for h in ["80+", "60+", "40+", "20+", "<20"]: Text { text: h; color: Theme.text3; font-size: 11.5px; font-weight: 600; horizontal-alignment: right; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; }
+            }
+            for c in Data.curves: HorizontalLayout {
+                Text { text: c.who; color: Theme.text2; font-size: 11.5px; font-weight: 700; width: 26px; }
+                for v in c.shares: Text { text: v; color: Theme.text2; font-size: 11.5px; horizontal-alignment: right; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; }
+            }
+        }
+    }
+}
+
+export component AnalysisModal inherits Modal {
+    title: "Analysis";
+    close => { Data.an-open = false; Data.done-typing(); }
+    Segmented {
+        label: "Analysis";
+        labels: ["Hand types", "Next card", "Equity graph"];
+        current: Data.an-tab;
+        selected(i) => { Data.analyse(i); }
+    }
+    if Data.an-tab == 0 && Data.has-result: HandTypes { }
+    if Data.an-tab == 1 && Data.an-msg == "" && Data.next-cells.length > 0: NextCards { }
+    if Data.an-tab == 2 && Data.an-msg == "" && Data.curves.length > 0: EquityGraph { }
+    if Data.an-msg != "" || Data.an-busy: HorizontalLayout {
+        alignment: center;
+        spacing: 10px;
+        padding: 30px;
+        if Data.an-busy: Spinner { y: (parent.height - self.height) / 2; }
+        Text {
+            text: Data.an-busy ? "Working it out… " + round(Data.an-progress * 100) + "%" : Data.an-msg;
+            color: Theme.text2;
+            font-size: 13px;
+            vertical-alignment: center;
+            accessible-live-region: polite;
+        }
+    }
+}
+
+/* ---------------- saved ranges ---------------- */
+
+export component RangesModal inherits Modal {
+    title: "Saved ranges";
+    card-w: 600px;
+    close => { Data.ranges-open = false; Data.done-typing(); }
+    VerticalLayout {
+        spacing: 8px;
+        Note { text: "Player " + (Data.ranges-player + 1) + " has: " + Data.ranges-current; }
+        HorizontalLayout {
+            spacing: 8px;
+            name := TextField {
+                horizontal-stretch: 1;
+                label: "Name for this range";
+                placeholder: "name it, e.g. Button 3-bet";
+                accepted(t) => { if (t != "") { Data.save-range(t); name.clear(); } }
+            }
+            Btn { text: "Save"; variant: 2; enabled: name.text != ""; clicked => { Data.save-range(name.text); name.clear(); } }
+        }
+    }
+    sv := ScrollView {
+        height: min(list.preferred-height, 380px);
+        content-width: self.visible-width;
+        content-height: list.preferred-height;
+        list := VerticalLayout {
+            width: sv.visible-width;
+            padding-right: 10px;
+            spacing: 2px;
+            for r[i] in Data.ranges: Rectangle {
+                height: 48px;
+                border-radius: 10px;
+                background: row-ta.has-hover ? #ffffff0a : transparent;
+                row-ta := TouchArea { }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    spacing: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text { text: r.name + (r.example ? "  (example)" : ""); color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
+                        Text { text: r.what; color: Theme.text3; font-size: 11.5px; overflow: elide; }
+                    }
+                    Btn { y: 9px; text: "Use"; label: "Use " + r.name; variant: 1; clicked => { Data.use-range(i); } }
+                    if !r.example: IconBtn { y: 9px; label: "Delete " + r.name; icon: IconKind.trash; danger: true; clicked => { Data.delete-range(i); } }
+                    if r.example: Rectangle { width: 30px; }
+                }
+            }
+        }
+    }
+}
+
+/* ---------------- hand types ---------------- */
+
+export component TypesModal inherits Modal {
+    title: "Hand types";
+    card-w: 760px;
+    close => { Data.types-open = false; Data.done-typing(); }
+    Note { text: "Combine them with  ,  (or)   :  (and)   !  (not)   and parentheses. “AA:ds, rundown:!pp” is double-suited aces, or a rundown without a pair."; }
+    for board in [false, true]: VerticalLayout {
+        spacing: 5px;
+        Text { text: board ? "ONLY FOR “NOW”: THE HAND ON THIS BOARD" : "FOR “HANDS” AND “NOW”: THE FIVE CARDS THEMSELVES"; color: Theme.text2; font-size: 11px; font-weight: 600; letter-spacing: 1px; }
+        for t in board ? Data.types-board : Data.types-hole: HorizontalLayout {
+            spacing: 14px;
+            Text { text: t.term; width: 250px; color: Theme.accent; font-size: 12.5px; font-weight: 600; wrap: word-wrap; }
+            Text { text: t.meaning; color: Theme.text2; font-size: 12.5px; wrap: word-wrap; horizontal-stretch: 1; }
+        }
+    }
+}

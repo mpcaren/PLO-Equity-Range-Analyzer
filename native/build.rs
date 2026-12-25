@@ -1,6 +1,8 @@
 fn main() {
     // fluent-dark: the standard widgets we use (ScrollView, AboutSlint) match the dark theme
-    let config = slint_build::CompilerConfiguration::new().with_style("fluent-dark".into());
+    // debug builds keep the element names, which the interface tests use
+    let debug = std::env::var("PROFILE").as_deref() == Ok("debug");
+    let config = slint_build::CompilerConfiguration::new().with_style("fluent-dark".into()).with_debug_info(debug);
     slint_build::compile_with_config("ui/app.slint", config).expect("compile the Slint UI");
 
     windows_resources();

@@ -4,7 +4,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Data, Theme, Motion, Ease, PlayerData } from "data.slint";
 import { Icon, IconKind } from "icons.slint";
 import { CardRow, Deck, HandChips } from "cards.slint";
-import { Panel, SectionTitle, Dim, Btn, IconBtn, Kbd, Spinner, Segmented, SwitchRow, NumInput, RangeSlider, ProgressRing, Donut, HtBar } from "widgets.slint";
+import { Panel, SectionTitle, Dim, Btn, IconBtn, Chip, Kbd, KeyFocus, Spinner, Segmented, SwitchRow, NumInput, TextField, RangeSlider, ProgressRing, Donut, HtBar } from "widgets.slint";
 
 // fades + rises its content in when created
 export component FadeIn inherits Rectangle {
@@ -41,31 +41,6 @@ component Badge inherits Rectangle {
     border-radius: 8px;
     background: pc.transparentize(84%);
     Text { text: root.text; color: root.pc; font-size: 12px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
-}
-
-component Chip inherits Rectangle {
-    in property <string> text;
-    in property <bool> on;
-    in property <color> pc;
-    callback clicked();
-    height: 24px;
-    border-radius: 12px;
-    border-width: 1px;
-    border-color: on ? pc.transparentize(45%) : ta.has-hover ? #ffffff38 : Theme.line2;
-    background: on ? pc.transparentize(90%) : transparent;
-    animate border-color, background { duration: Motion.fast; }
-    HorizontalLayout {
-        padding-left: 9px;
-        padding-right: 9px;
-        Text {
-            text: root.text;
-            color: root.on ? root.pc : ta.has-hover ? Theme.text : Theme.text3;
-            font-size: 11.5px;
-            font-weight: 600;
-            vertical-alignment: center;
-        }
-    }
-    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
 component Results inherits Rectangle {
@@ -113,7 +88,7 @@ component Results inherits Rectangle {
         if root.p.has-res: HtBar {
             height: 5px;
             segs: root.p.ht;
-            TouchArea { mouse-cursor: pointer; clicked => { Data.ht-open = true; } }
+            TouchArea { mouse-cursor: pointer; clicked => { Data.analyse(0); } }
         }
         if !root.p.has-res: VerticalLayout {
             spacing: 10px;
@@ -125,6 +100,67 @@ component Results inherits Rectangle {
             }
             Text { text: Data.calculating ? "Calculating…" : "No result yet"; color: Theme.text3; font-size: 12px; }
         }
+    }
+}
+
+// one street's band in the filter panel
+component BandRow inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> label;
+    in property <int> lo;
+    in property <int> hi;
+    in property <color> pc;
+    callback edited(int, int);
+    spacing: 10px;
+    Text { width: 52px; text: root.name; color: Theme.text2; font-size: 11.5px; font-weight: 600; vertical-alignment: center; }
+    NumInput { label: root.label + ", from percentile"; value: root.lo; edited(v) => { root.edited(min(v, root.hi - 1), root.hi); } }
+    RangeSlider {
+        compact: true;
+        label: root.label;
+        lo: root.lo;
+        hi: root.hi;
+        pc: root.pc;
+        horizontal-stretch: 1;
+        range-changed(a, b) => { root.edited(a, b); }
+    }
+    NumInput { label: root.label + ", to percentile"; value: root.hi; edited(v) => { root.edited(root.lo, max(v, root.lo + 1)); } }
+}
+
+// a hand-type field with its usual terms as chips
+component TypesRow inherits VerticalLayout {
+    in property <string> name;
+    in property <string> label;
+    in property <string> value;
+    in property <string> error;
+    in property <string> placeholder;
+    in property <color> pc;
+    in property <[string]> terms;
+    in property <[string]> names;
+    callback edited(string);
+    callback toggled(string);
+    spacing: 6px;
+    HorizontalLayout {
+        spacing: 10px;
+        Text { width: 52px; text: root.name; color: Theme.text2; font-size: 11.5px; font-weight: 600; vertical-alignment: center; }
+        TextField {
+            horizontal-stretch: 1;
+            label: root.label;
+            value: root.value;
+            placeholder: root.placeholder;
+            error: root.error != "";
+            edited(t) => { root.edited(t); }
+            accepted(t) => { Data.done-typing(); }
+        }
+    }
+    if root.error != "": HorizontalLayout {
+        padding-left: 62px;
+        Text { text: root.error; color: Theme.danger; font-size: 11.5px; wrap: word-wrap; accessible-live-region: polite; }
+    }
+    HorizontalLayout {
+        padding-left: 62px;
+        spacing: 4px;
+        for t[i] in root.terms: Chip { text: root.names[i]; pc: root.pc; on: Data.has-term(root.value, t); clicked => { root.toggled(t); } }
+        Rectangle { horizontal-stretch: 1; }
     }
 }
 
@@ -169,14 +205,23 @@ component PlayerRow inherits Rectangle {
                 Badge { text: "P" + (root.pi + 1); pc: root.pc; y: (parent.height - self.height) / 2; }
                 Segmented {
                     width: 222px;
+                    label: "Player " + (root.pi + 1) + " holds";
                     labels: ["Hand", "Range", "Random"];
                     current: root.p.mode;
                     font-size: 12px;
                     selected(m) => { Data.set-mode(root.pi, m); }
                 }
+                if root.p.mode == 1 && root.p.combos != "": Text {
+                    text: root.p.combos;
+                    color: Theme.text3;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
                 Rectangle { horizontal-stretch: 1; }
-                if root.p.mode == 0: IconBtn { icon: IconKind.x; clicked => { Data.clear-player(root.pi); } }
-                if Data.nplayers > 2: IconBtn { icon: IconKind.trash; danger: true; clicked => { Data.remove-player(root.pi); } }
+                if root.p.mode == 1: IconBtn { label: "Saved ranges for player " + (root.pi + 1); icon: IconKind.folder; clicked => { Data.open-ranges(root.pi); } }
+                if root.p.mode == 0: IconBtn { label: "Clear player " + (root.pi + 1) + "'s cards"; icon: IconKind.x; clicked => { Data.clear-player(root.pi); } }
+                if Data.nplayers > 2: IconBtn { label: "Remove player " + (root.pi + 1); icon: IconKind.trash; danger: true; clicked => { Data.remove-player(root.pi); } }
             }
             if root.p.mode == 0: FadeIn {
                 HorizontalLayout {
@@ -209,7 +254,7 @@ component PlayerRow inherits Rectangle {
                     spacing: 8px;
                     HorizontalLayout {
                         spacing: 12px;
-                        NumInput { value: root.p.lo; edited(v) => { Data.set-range(root.pi, min(v, root.p.hi - 1), root.p.hi); } }
+                        NumInput { label: "Range from percentile"; value: root.p.lo; edited(v) => { Data.set-range(root.pi, min(v, root.p.hi - 1), root.p.hi); } }
                         RangeSlider {
                             lo: root.p.lo;
                             hi: root.p.hi;
@@ -217,7 +262,7 @@ component PlayerRow inherits Rectangle {
                             horizontal-stretch: 1;
                             range-changed(a, b) => { Data.set-range(root.pi, a, b); }
                         }
-                        NumInput { value: root.p.hi; edited(v) => { Data.set-range(root.pi, root.p.lo, max(v, root.p.lo + 1)); } }
+                        NumInput { label: "Range to percentile"; value: root.p.hi; edited(v) => { Data.set-range(root.pi, root.p.lo, max(v, root.p.lo + 1)); } }
                     }
                     HorizontalLayout {
                         spacing: 4px;
@@ -227,19 +272,24 @@ component PlayerRow inherits Rectangle {
                         Chip { text: "Top 50%"; pc: root.pc; on: root.p.lo == 50 && root.p.hi == 100; clicked => { Data.set-range(root.pi, 50, 100); } }
                         Chip { text: "Any"; pc: root.pc; on: root.p.lo == 0 && root.p.hi == 100; clicked => { Data.set-range(root.pi, 0, 100); } }
                         Rectangle { horizontal-stretch: 1; }
-                        if !Data.dbl: Rectangle {
+                        Rectangle {
                             height: 24px;
                             horizontal-stretch: 0;
                             border-radius: 12px;
-                            background: root.p.chained ? #f4c94c1a : #ffffff0a;
+                            background: root.p.narrowed ? #f4c94c1a : #ffffff0a;
+                            accessible-role: button;
+                            accessible-label: root.p.narrowed ? "Range filters, on" : "Range filters";
+                            accessible-expandable: true;
+                            accessible-expanded: root.p.filters-open;
+                            accessible-action-default => { Data.toggle-filters(root.pi); }
                             HorizontalLayout {
                                 padding-left: 9px;
                                 padding-right: 9px;
                                 spacing: 5px;
-                                Icon { kind: IconKind.filter; size: 13px; color: root.p.chained ? Theme.gold : Theme.text3; y: (parent.height - self.height) / 2; }
+                                Icon { kind: IconKind.filter; size: 13px; color: root.p.narrowed ? Theme.gold : Theme.text3; y: (parent.height - self.height) / 2; }
                                 Text {
-                                    text: root.p.chained ? "Street filters on" : "Street filters";
-                                    color: root.p.chained ? Theme.gold : filt-ta.has-hover ? Theme.text : Theme.text3;
+                                    text: root.p.narrowed ? "Filters on" : "Filters";
+                                    color: root.p.narrowed ? Theme.gold : filt-ta.has-hover ? Theme.text : Theme.text3;
                                     font-size: 11.5px;
                                     font-weight: 600;
                                     vertical-alignment: center;
@@ -247,39 +297,78 @@ component PlayerRow inherits Rectangle {
                                 Icon {
                                     kind: IconKind.chevron;
                                     size: 13px;
-                                    color: root.p.chained ? Theme.gold : Theme.text3;
+                                    color: root.p.narrowed ? Theme.gold : Theme.text3;
                                     y: (parent.height - self.height) / 2;
                                     transform-rotation: root.p.filters-open ? 180deg : 0deg;
                                     animate transform-rotation { duration: Motion.med; easing: Ease.spring; }
                                 }
                             }
+                            KeyFocus { ring-radius: 12px; activated => { Data.toggle-filters(root.pi); } }
                             filt-ta := TouchArea { mouse-cursor: pointer; clicked => { Data.toggle-filters(root.pi); } }
                         }
                     }
-                    if !Data.dbl && root.p.filters-open: FadeIn {
+                    if root.p.filters-open: FadeIn {
                         VerticalLayout {
-                            spacing: 6px;
-                            Text {
-                                text: "Keep only this slice of the previous street's survivors, re-ranked each street. 0–100 = no filter.";
-                                color: Theme.text3;
-                                font-size: 11.5px;
-                                wrap: word-wrap;
-                            }
-                            for k in 2: HorizontalLayout {
+                            spacing: 8px;
+                            padding-top: 2px;
+                            HorizontalLayout {
                                 spacing: 10px;
-                                property <int> flo: k == 0 ? root.p.flo : root.p.tlo;
-                                property <int> fhi: k == 0 ? root.p.fhi : root.p.thi;
-                                Text { width: 40px; text: k == 0 ? "Flop" : "Turn"; color: Theme.text2; font-size: 11.5px; font-weight: 600; vertical-alignment: center; }
-                                NumInput { value: parent.flo; edited(v) => { Data.set-filter(root.pi, k, min(v, parent.fhi - 1), parent.fhi); } }
-                                RangeSlider {
-                                    compact: true;
-                                    lo: parent.flo;
-                                    hi: parent.fhi;
-                                    pc: root.pc;
+                                Text {
+                                    text: Data.ranked ? "Preflop and Hands decide which hands are dealt in. The slider above picks from those by strength on this board, and Now keeps only these types." : "Applied to the hands picked by the slider above.";
+                                    color: Theme.text3;
+                                    font-size: 11.5px;
+                                    wrap: word-wrap;
                                     horizontal-stretch: 1;
-                                    range-changed(a, b) => { Data.set-filter(root.pi, k, a, b); }
                                 }
-                                NumInput { value: parent.fhi; edited(v) => { Data.set-filter(root.pi, k, parent.flo, max(v, parent.flo + 1)); } }
+                                Btn { text: "Hand types…"; font-size: 11.5px; label: "Explain hand types"; clicked => { Data.types-open = true; } }
+                            }
+                            if Data.ranked: BandRow {
+                                name: "Preflop";
+                                label: "Preflop filter";
+                                lo: root.p.plo;
+                                hi: root.p.phi;
+                                pc: root.pc;
+                                edited(a, b) => { Data.set-filter(root.pi, 0, a, b); }
+                            }
+                            TypesRow {
+                                name: "Hands";
+                                label: "Starting-hand types";
+                                placeholder: "any — try AA:ds, rundown";
+                                value: root.p.start;
+                                error: root.p.start-err;
+                                pc: root.pc;
+                                terms: ["AA", "ds", "rundown", "sa"];
+                                names: ["Aces", "Double-suited", "Rundown", "Suited ace"];
+                                edited(t) => { Data.set-start(root.pi, t); }
+                                toggled(t) => { Data.toggle-term(root.pi, false, t); }
+                            }
+                            if Data.nboard >= 4: BandRow {
+                                name: "Flop";
+                                label: "Flop filter";
+                                lo: root.p.flo;
+                                hi: root.p.fhi;
+                                pc: root.pc;
+                                edited(a, b) => { Data.set-filter(root.pi, 1, a, b); }
+                            }
+                            if Data.nboard >= 5: BandRow {
+                                name: "Turn";
+                                label: "Turn filter";
+                                lo: root.p.tlo;
+                                hi: root.p.thi;
+                                pc: root.pc;
+                                edited(a, b) => { Data.set-filter(root.pi, 2, a, b); }
+                            }
+                            if Data.ranked: TypesRow {
+                                name: "Now";
+                                label: "Hand types on this board";
+                                placeholder: "anything — try set, nfd:wrap";
+                                value: root.p.made;
+                                error: root.p.made-err;
+                                pc: root.pc;
+                                terms: ["set", "2p+", "fd", "wrap"];
+                                names: ["Set", "2 pair+", "Flush draw", "Wrap"];
+                                edited(t) => { Data.set-made(root.pi, t); }
+                                toggled(t) => { Data.toggle-term(root.pi, true, t); }
                             }
                         }
                     }
@@ -322,6 +411,9 @@ component PlayerRow inherits Rectangle {
 component Notice inherits FadeIn {
     in property <string> text;
     in property <int> kind;
+    accessible-role: region;
+    accessible-label: "Notice";
+    accessible-live-region: polite;
     Rectangle {
         border-radius: 10px;
         border-width: 1px;
@@ -350,6 +442,7 @@ component TablePanel inherits Panel {
         Rectangle { horizontal-stretch: 1; }
         Segmented {
             width: 240px;
+            label: "Boards";
             labels: ["Single board", "Double board"];
             current: Data.dbl ? 1 : 0;
             font-size: 12px;
@@ -357,10 +450,10 @@ component TablePanel inherits Panel {
         }
         Rectangle { width: 13px; Rectangle { x: 6px; width: 1px; height: 18px; y: 6px; background: Theme.line2; } }
         Dim { text: "Deal"; }
-        Btn { text: "Flop"; has-icon: true; icon: IconKind.dice; enabled: !Data.busy-board; clicked => { Data.deal-board(3); } }
-        Btn { text: "Turn"; enabled: !Data.busy-board; clicked => { Data.deal-board(4); } }
-        Btn { text: "River"; enabled: !Data.busy-board; clicked => { Data.deal-board(5); } }
-        IconBtn { icon: IconKind.x; clicked => { Data.clear-boards(); } }
+        Btn { text: "Flop"; label: "Deal a random flop"; has-icon: true; icon: IconKind.dice; enabled: !Data.busy-board; clicked => { Data.deal-board(3); } }
+        Btn { text: "Turn"; label: "Deal a random board to the turn"; enabled: !Data.busy-board; clicked => { Data.deal-board(4); } }
+        Btn { text: "River"; label: "Deal a random full board"; enabled: !Data.busy-board; clicked => { Data.deal-board(5); } }
+        IconBtn { label: "Clear the board"; icon: IconKind.x; clicked => { Data.clear-boards(); } }
     }
     Rectangle {
         border-radius: 13px;
@@ -424,13 +517,13 @@ component PlayersPanel inherits Panel {
             HorizontalLayout {
                 padding-left: 2px;
                 padding-right: 2px;
-                IconBtn { icon: IconKind.minus; size: 26px; enabled: Data.nplayers > 2; y: 2px; clicked => { Data.remove-player(Data.nplayers - 1); } }
+                IconBtn { label: "Remove the last player"; icon: IconKind.minus; size: 26px; enabled: Data.nplayers > 2; y: 2px; clicked => { Data.remove-player(Data.nplayers - 1); } }
                 Text { text: Data.nplayers; color: Theme.text; font-weight: 700; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; horizontal-stretch: 1; }
-                IconBtn { icon: IconKind.plus; size: 26px; enabled: Data.nplayers < 6; y: 2px; clicked => { Data.add-player(); } }
+                IconBtn { label: "Add a player"; icon: IconKind.plus; size: 26px; enabled: Data.nplayers < 6; y: 2px; clicked => { Data.add-player(); } }
             }
         }
         Rectangle { width: 13px; Rectangle { x: 6px; width: 1px; height: 18px; y: 6px; background: Theme.line2; } }
-        Btn { text: "Hand types"; has-icon: true; icon: IconKind.bars; enabled: Data.has-result; clicked => { Data.ht-open = true; } }
+        Btn { text: "Analysis"; has-icon: true; icon: IconKind.bars; enabled: Data.can-calc; clicked => { Data.analyse(Data.an-tab); } }
         Btn { text: "Copy"; has-icon: true; icon: IconKind.copy; enabled: Data.has-result; clicked => { Data.copy-results(); } }
         Btn { text: "Clear all"; has-icon: true; icon: IconKind.trash; clicked => { Data.clear-all(); } }
     }
@@ -450,6 +543,10 @@ component PlayersPanel inherits Panel {
                 Icon { kind: IconKind.plus; size: 16px; color: add-ta.has-hover ? Theme.accent : Theme.text3; y: (parent.height - self.height) / 2; }
                 Text { text: "Add player"; color: add-ta.has-hover ? Theme.accent : Theme.text3; font-size: 13px; font-weight: 600; vertical-alignment: center; }
             }
+            accessible-role: button;
+            accessible-label: "Add a player";
+            accessible-action-default => { Data.add-player(); }
+            KeyFocus { ring-radius: 14px; activated => { Data.add-player(); } }
             add-ta := TouchArea { mouse-cursor: pointer; clicked => { Data.add-player(); } }
         }
         if Data.notice != "": Notice { text: Data.notice; kind: Data.notice-kind; }
@@ -494,6 +591,12 @@ component DeckDock inherits Rectangle {
                         animate transform-rotation { duration: Motion.med; easing: Ease.spring; }
                     }
                 }
+                accessible-role: button;
+                accessible-label: "Card deck";
+                accessible-expandable: true;
+                accessible-expanded: Data.deck-open;
+                accessible-action-default => { Data.toggle-deck(); }
+                KeyFocus { ring-radius: 8px; activated => { Data.toggle-deck(); } }
                 dk-ta := TouchArea { mouse-cursor: pointer; clicked => { Data.toggle-deck(); } }
             }
             if Data.pending-rank != "": FadeIn {
@@ -530,6 +633,11 @@ component CalcButton inherits Rectangle {
     clip: true;
     property <bool> run: Data.calculating;
     property <bool> on: run || Data.can-calc;
+    function act() { if (root.run) { Data.cancel(); } else if (Data.can-calc) { Data.calculate(); } }
+    accessible-role: button;
+    accessible-label: run ? "Cancel" : "Calculate";
+    accessible-enabled: on;
+    accessible-action-default => { root.act(); }
     background: run ? Theme.surface3 : !Data.can-calc ? Theme.surface3 : ta.has-hover ? @linear-gradient(135deg, #5cecb8 0%, #14c48b 55%, #0ea877 100%) : @linear-gradient(135deg, #4be6ae 0%, #10b981 55%, #0b9a6e 100%);
     border-width: run || !Data.can-calc ? 1px : 0px;
     border-color: Theme.line2;
@@ -571,15 +679,17 @@ component CalcButton inherits Rectangle {
         drop-shadow-blur: 8px;
         drop-shadow-color: Theme.accent;
     }
+    KeyFocus { enabled: root.on; ring-radius: 14px; activated => { root.act(); } }
     ta := TouchArea {
         mouse-cursor: root.on ? pointer : default;
-        clicked => { if (root.run) { Data.cancel(); } else if (Data.can-calc) { Data.calculate(); } }
+        clicked => { root.act(); }
     }
 }
 
 component RunPanel inherits Panel {
     SectionTitle { text: "RUN"; }
     Segmented {
+        label: "Precision";
         labels: [Data.presets[0].name, Data.presets[1].name, Data.presets[2].name];
         subs: [Data.presets[0].sub, Data.presets[1].sub, Data.presets[2].sub];
         current: Data.precision;
@@ -635,6 +745,9 @@ component RunPanel inherits Panel {
                         color: setup-ta.has-hover ? #ffe08a : Theme.gold;
                         font-size: 12px;
                         font-weight: 600;
+                        accessible-role: button;
+                        accessible-label: "Set up the preflop rank table";
+                        accessible-action-default => { Data.view = 3; Data.view-changed(3); }
                         setup-ta := TouchArea { mouse-cursor: pointer; clicked => { Data.view = 3; Data.view-changed(3); } }
                     }
                 }
@@ -697,7 +810,7 @@ component FinderPanel inherits Panel {
         HorizontalLayout {
             spacing: 8px;
             Text { text: "Hand at percentile"; color: Theme.text2; font-size: 13px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-            NumInput { value: Data.pct-q; edited(v) => { Data.pct-q = v; Data.pct-changed(); } }
+            NumInput { label: "Percentile to look up"; value: Data.pct-q; edited(v) => { Data.pct-q = v; Data.pct-changed(); } }
             Dim { text: Data.pct-street; width: 78px; }
         }
         HorizontalLayout {
@@ -715,7 +828,7 @@ component FinderPanel inherits Panel {
         HorizontalLayout {
             spacing: 8px;
             Text { text: "Hand with equity"; color: Theme.text2; font-size: 13px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-            NumInput { value: Data.eq-q; edited(v) => { Data.eq-q = v; } }
+            NumInput { label: "Equity to look for, in percent"; value: Data.eq-q; edited(v) => { Data.eq-q = v; } }
             Btn { text: "Find"; variant: 1; busy: Data.eq-busy; enabled: !Data.eq-busy && Data.board-ok; clicked => { Data.find-eq(); } }
         }
         HorizontalLayout {
@@ -741,7 +854,8 @@ component FinderPanel inherits Panel {
         Dim { text: "Deal to"; horizontal-stretch: 1; }
         Segmented {
             width: Data.nplayers * 40px;
-            labels: Data.nplayers == 2 ? ["P1", "P2"] : Data.nplayers == 3 ? ["P1", "P2", "P3"] : Data.nplayers == 4 ? ["P1", "P2", "P3", "P4"] : Data.nplayers == 5 ? ["P1", "P2", "P3", "P4", "P5"] : ["P1", "P2", "P3", "P4", "P5", "P6"];
+            label: "Deal to player";
+            labels: Data.player-tabs;
             current: Data.sel-p;
             font-size: 11.5px;
             selected(i) => { Data.select-player(i); }

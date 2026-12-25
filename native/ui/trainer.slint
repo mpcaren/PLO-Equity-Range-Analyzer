@@ -3,7 +3,7 @@
 import { Data, Theme, Motion, Ease } from "data.slint";
 import { Icon, IconKind } from "icons.slint";
 import { PlayingCard } from "cards.slint";
-import { Panel, Btn, IconBtn, Kbd, Spinner, Segmented } from "widgets.slint";
+import { Panel, Btn, IconBtn, Kbd, KeyFocus, Spinner, Segmented } from "widgets.slint";
 import { FadeIn } from "calculator.slint";
 
 // a card that flips in after `delay`
@@ -171,6 +171,7 @@ export component EquityTrainerView inherits Rectangle {
             spacing: 10px;
             Segmented {
                 width: 230px;
+                label: "Boards";
                 labels: ["Single board", "Double board"];
                 current: Data.q-dbl ? 1 : 0;
                 font-size: 12px;
@@ -179,6 +180,7 @@ export component EquityTrainerView inherits Rectangle {
             Text { text: "Opponents"; color: Theme.text3; font-size: 12px; vertical-alignment: center; }
             Segmented {
                 width: 230px;
+                label: "Opponents";
                 labels: ["Mixed", "1", "2", "3", "4", "5"];
                 current: Data.q-opp-sel;
                 font-size: 12px;
@@ -190,7 +192,7 @@ export component EquityTrainerView inherits Rectangle {
             Stat { label: "AVG ERROR"; value: Data.q-stat-avg; }
             Rectangle { width: 1px; background: Theme.line; }
             Stat { label: "BEST"; value: Data.q-stat-best; }
-            IconBtn { icon: IconKind.refresh; y: 6px; clicked => { Data.q-reset-stats(); } }
+            IconBtn { label: "Reset the score"; icon: IconKind.refresh; y: 6px; clicked => { Data.q-reset-stats(); } }
         }
         // a fresh stage per question so everything deals in again
         for q in [Data.q-num]: Stage {
@@ -226,6 +228,7 @@ export component EquityTrainerView inherits Rectangle {
                         padding-right: 14px;
                         guess := TextInput {
                             text: "";
+                            accessible-label: "Your equity estimate, in percent";
                             enabled: !Data.q-answered;
                             input-type: decimal;
                             color: Theme.text;
@@ -295,6 +298,7 @@ export component StackOffTrainerView inherits Rectangle {
             Text { text: "SPR"; color: Theme.text3; font-size: 12px; vertical-alignment: center; }
             Segmented {
                 width: 210px;
+                label: "Stack-to-pot ratio";
                 labels: ["Mixed", "3", "5", "7", "10"];
                 current: Data.s-spr-sel;
                 font-size: 12px;
@@ -303,17 +307,48 @@ export component StackOffTrainerView inherits Rectangle {
             Text { text: "Opponents"; color: Theme.text3; font-size: 12px; vertical-alignment: center; }
             Segmented {
                 width: 230px;
+                label: "Opponents";
                 labels: ["Mixed", "1", "2", "3", "4", "5"];
                 current: Data.s-opp-sel;
                 font-size: 12px;
                 selected(i) => { Data.s-opp-sel = i; Data.s-deal(); }
             }
+            Rectangle { horizontal-stretch: 1; }
+            Stat { label: "CORRECT"; value: Data.s-stat-pct; }
+            Rectangle { width: 1px; background: Theme.line; }
+            Stat { label: "STREAK"; value: Data.s-stat-streak; }
+            Rectangle { width: 1px; background: Theme.line; }
+            Stat { label: "BEST"; value: Data.s-stat-best; }
+            IconBtn { label: "Reset the score"; icon: IconKind.refresh; y: 6px; clicked => { Data.s-reset-stats(); } }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            Text { text: "Hands played preflop"; color: Theme.text3; font-size: 12px; vertical-alignment: center; }
+            Segmented {
+                width: 300px;
+                label: "Hands everyone plays preflop";
+                labels: ["Any", "Top 70%", "Top 50%", "Top 30%"];
+                current: Data.s-pre-sel;
+                font-size: 12px;
+                selected(i) => { Data.s-pre-sel = i; Data.settings-changed(); Data.s-deal(); }
+            }
+            if Data.s-pre-sel > 0 && !Data.ranks-loaded: Text { text: "needs the rank table (Settings); using any hand"; color: Theme.warn; font-size: 12px; vertical-alignment: center; }
             Text { text: "Difficulty"; color: Theme.text3; font-size: 12px; vertical-alignment: center; }
             Rectangle {
                 width: 100px;
                 // smaller margin = harder: drag right to make it harder
+                accessible-role: slider;
+                accessible-label: "How close the decisions are, in points";
+                accessible-value: Data.s-margin;
+                accessible-value-minimum: 1;
+                accessible-value-maximum: 15;
+                accessible-value-step: 0.5;
+                function nudge(by: float) { Data.s-margin = clamp(Data.s-margin + by, 1, 15); }
+                accessible-action-increment => { self.nudge(0.5); }
+                accessible-action-decrement => { self.nudge(-0.5); }
                 Rectangle { y: (parent.height - 4px) / 2; height: 4px; border-radius: 2px; background: #ffffff1a; }
                 Rectangle {
+                    x: 0;
                     y: (parent.height - 4px) / 2;
                     height: 4px;
                     border-radius: 2px;
@@ -330,6 +365,7 @@ export component StackOffTrainerView inherits Rectangle {
                     border-width: 2px;
                     border-color: Theme.accent;
                 }
+                KeyFocus { steps: true; step(d) => { parent.nudge(-d * 0.5); } }
                 TouchArea {
                     mouse-cursor: pointer;
                     function set(x: length) { Data.s-margin = round(clamp(15 - x / parent.width * 14, 1, 15) * 2) / 2; }
@@ -339,12 +375,6 @@ export component StackOffTrainerView inherits Rectangle {
             }
             Text { text: "±" + Data.s-margin + "pp"; color: Theme.text2; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 46px; }
             Rectangle { horizontal-stretch: 1; }
-            Stat { label: "CORRECT"; value: Data.s-stat-pct; }
-            Rectangle { width: 1px; background: Theme.line; }
-            Stat { label: "STREAK"; value: Data.s-stat-streak; }
-            Rectangle { width: 1px; background: Theme.line; }
-            Stat { label: "BEST"; value: Data.s-stat-best; }
-            IconBtn { icon: IconKind.refresh; y: 6px; clicked => { Data.s-reset-stats(); } }
         }
         for q in [Data.s-num]: Stage {
             qn: q;

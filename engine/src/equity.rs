@@ -301,7 +301,7 @@ impl Setup<'_> {
             }
         }
         let mut sweeps = 1;
-        if trial % RESTART == 0 {
+        if trial.is_multiple_of(RESTART) {
             // hands already dealt may leave a later player none: start over
             let mut deals = 0;
             'deal: loop {

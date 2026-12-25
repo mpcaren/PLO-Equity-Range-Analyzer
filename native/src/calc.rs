@@ -1,7 +1,9 @@
 //! Calculator state: players, boards, dead cards and the "active slot" the
-//! next picked card goes into. A port of desktop/src/lib/calcState.js —
-//! same dealing order, ownership rules, validation and request specs.
+//! next picked card goes into. It began as a port of
+//! desktop/src/lib/calcState.js and keeps its dealing order and ownership
+//! rules; the range filters and saved ranges are this app's own.
 
+use plo5::handtypes::{HandExpr, Scope};
 use serde::{Deserialize, Serialize};
 
 pub const DEAD_SLOTS: usize = 6;
@@ -23,11 +25,150 @@ pub struct Band {
     pub hi: f64,
 }
 
+impl Default for Band {
+    fn default() -> Self {
+        Band::FULL
+    }
+}
+
 impl Band {
     pub const FULL: Band = Band { lo: 0.0, hi: 100.0 };
     pub fn active(&self) -> bool {
         self.lo > 0.0 || self.hi < 100.0
     }
+
+    fn clamped(self) -> Band {
+        Band { lo: self.lo.clamp(0.0, 100.0), hi: self.hi.clamp(0.0, 100.0) }
+    }
+}
+
+/// Everything about a range player's range; also what a saved range holds.
+/// Fields added later must have defaults: state files outlive app versions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Range {
+    /// the main band, on the current street
+    pub lo: f64,
+    pub hi: f64,
+    /// bands of the earlier streets: preflop, flop, turn
+    pub pre: Band,
+    pub chain: [Band; 2],
+    /// starting-hand types, and hand types on the board
+    pub start: String,
+    pub made: String,
+}
+
+impl Default for Range {
+    fn default() -> Self {
+        Range { lo: 0.0, hi: 100.0, pre: Band::FULL, chain: [Band::FULL; 2], start: String::new(), made: String::new() }
+    }
+}
+
+/// longest hand-type text accepted
+const EXPR_MAX: usize = 200;
+
+impl Range {
+    fn sane(mut self) -> Range {
+        let main = Band { lo: self.lo, hi: self.hi }.clamped();
+        (self.lo, self.hi) = (main.lo, main.hi);
+        self.pre = self.pre.clamped();
+        self.chain = self.chain.map(Band::clamped);
+        self.start.retain(|c| !c.is_control());
+        self.made.retain(|c| !c.is_control());
+        if self.start.chars().count() > EXPR_MAX {
+            self.start.clear();
+        }
+        if self.made.chars().count() > EXPR_MAX {
+            self.made.clear();
+        }
+        self
+    }
+
+    /// does anything beyond the main band narrow it on this board?
+    pub fn narrowed(&self, b: Boards) -> bool {
+        let e = |s: &str| !s.trim().is_empty();
+        e(&self.start) || b.ranked && (self.pre.active() || e(&self.made)) || (0..2).any(|k| b.street_applies(k) && self.chain[k].active())
+    }
+
+    /// the engine's spec for this range (see engine/src/api.rs), leaving
+    /// out filters that do not apply to the boards yet
+    pub fn spec(&self, b: Boards) -> String {
+        let band = |x: Band| format!("{}-{}", fmt_num(x.lo), fmt_num(x.hi));
+        let mut s = String::new();
+        let pre = b.ranked && self.pre.active();
+        let start = self.start.trim();
+        if pre || !start.is_empty() {
+            s += &format!("[{}{}{start}]", if pre { band(self.pre) } else { String::new() }, if start.is_empty() { "" } else { ";" });
+        }
+        let on = |k: usize| b.street_applies(k) && self.chain[k].active();
+        if on(1) {
+            s += &format!("{}>{}>", band(self.chain[0]), band(self.chain[1]));
+        } else if on(0) {
+            s += &format!("{}>", band(self.chain[0]));
+        }
+        s += &band(Band { lo: self.lo, hi: self.hi });
+        let made = self.made.trim();
+        if b.ranked && !made.is_empty() {
+            s += &format!("{{{made}}}");
+        }
+        s
+    }
+
+    /// short description for legends and the saved-range list
+    pub fn label(&self, b: Boards) -> String {
+        let band = |x: Band| match (x.lo, x.hi) {
+            (lo, 100.0) if lo > 0.0 => format!("top {}%", fmt_num(100.0 - lo)),
+            (0.0, hi) if hi < 100.0 => format!("bottom {}%", fmt_num(hi)),
+            (lo, hi) => format!("{}–{} pct", fmt_num(lo), fmt_num(hi)),
+        };
+        let mut v = Vec::new();
+        if b.ranked && self.pre.active() {
+            v.push(format!("{} preflop", band(self.pre)));
+        }
+        if !self.start.trim().is_empty() {
+            v.push(self.start.trim().to_string());
+        }
+        for (k, street) in ["flop", "turn"].iter().enumerate() {
+            if b.street_applies(k) && self.chain[k].active() {
+                v.push(format!("{} on the {street}", band(self.chain[k])));
+            }
+        }
+        let main = Band { lo: self.lo, hi: self.hi };
+        if main.active() {
+            v.push(band(main));
+        }
+        if b.ranked && !self.made.trim().is_empty() {
+            v.push(self.made.trim().to_string());
+        }
+        if v.is_empty() { "any hand".into() } else { v.join(" · ") }
+    }
+}
+
+/// What the boards allow a range to be filtered by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Boards {
+    /// hands are ranked on a board (or two), not preflop
+    pub ranked: bool,
+    /// cards on the single board; 0 with a double board
+    pub single: usize,
+}
+
+impl Boards {
+    /// everything applies: for describing a range away from any table
+    pub const ALL: Boards = Boards { ranked: true, single: 5 };
+
+    /// does the flop (0) or turn (1) band apply? Only once a later street
+    /// is out, and only on a single board.
+    pub fn street_applies(&self, k: usize) -> bool {
+        self.single > 3 + k
+    }
+}
+
+/// a range kept by name
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedRange {
+    pub name: String,
+    pub range: Range,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,9 +177,8 @@ pub struct Player {
     pub id: u32,
     pub mode: Mode,
     pub cards: [Card; 5],
-    pub lo: f64,
-    pub hi: f64,
-    pub chain: [Band; 2],
+    #[serde(flatten)]
+    pub range: Range,
     #[serde(skip)]
     pub filters_open: bool,
 }
@@ -101,7 +241,7 @@ impl Calc {
     fn new_player(&mut self, mode: Mode) -> Player {
         let id = self.next_id;
         self.next_id += 1;
-        Player { id, mode, cards: [None; 5], lo: 0.0, hi: 100.0, chain: [Band::FULL; 2], filters_open: false }
+        Player { id, mode, cards: [None; 5], range: Range::default(), filters_open: false }
     }
 
     /* ---------------- persistence ---------------- */
@@ -120,16 +260,13 @@ impl Calc {
     pub fn revive(saved: Saved) -> Calc {
         let mut c = Calc::default();
         let ok = |x: &Card| x.filter(|&v| v < 52);
-        let band = |b: Band| Band { lo: b.lo.clamp(0.0, 100.0), hi: b.hi.clamp(0.0, 100.0) };
         let mut players: Vec<Player> = Vec::new();
         for p in saved.players.into_iter().take(MAX_PLAYERS) {
             let mut np = c.new_player(p.mode);
             for i in 0..5 {
                 np.cards[i] = ok(&p.cards[i]);
             }
-            np.lo = p.lo.clamp(0.0, 100.0);
-            np.hi = p.hi.clamp(0.0, 100.0);
-            np.chain = [band(p.chain[0]), band(p.chain[1])];
+            np.range = p.range.sane();
             players.push(np);
         }
         while players.len() < 2 {
@@ -450,6 +587,11 @@ impl Calc {
         (n(&self.board), if self.dbl { n(&self.board2) } else { 0 })
     }
 
+    pub fn boards(&self) -> Boards {
+        let (nb, nb2) = self.counts();
+        Boards { ranked: nb >= 3 && (!self.dbl || nb2 >= 3), single: if self.dbl { 0 } else { nb } }
+    }
+
     /// why the setup can't be calculated yet, or None
     pub fn validate(&self, ranks_loaded: bool) -> Option<String> {
         let (nb, nb2) = self.counts();
@@ -473,14 +615,25 @@ impl Calc {
                     }
                 }
                 Mode::Range => {
-                    if p.hi <= p.lo {
+                    let (r, b) = (&p.range, self.boards());
+                    if r.hi <= r.lo {
                         return Some(format!("Player {}: the range is empty", i + 1));
                     }
-                    if !self.dbl && (p.chain[0].hi <= p.chain[0].lo || p.chain[1].hi <= p.chain[1].lo) {
+                    let empty = |x: Band| x.hi <= x.lo;
+                    if b.ranked && empty(r.pre) || (0..2).any(|k| b.street_applies(k) && empty(r.chain[k])) {
                         return Some(format!("Player {}: a street filter is empty", i + 1));
+                    }
+                    if let Err(e) = HandExpr::parse(&r.start, Scope::Start) {
+                        return Some(format!("Player {}, starting hands: {e}", i + 1));
+                    }
+                    if let (true, Err(e)) = (b.ranked, HandExpr::parse(&r.made, Scope::Board)) {
+                        return Some(format!("Player {}, on this board: {e}", i + 1));
                     }
                     if nb == 0 && (!self.dbl || nb2 == 0) && !ranks_loaded {
                         return Some("Preflop ranges need the rank table — build it once in Settings".into());
+                    }
+                    if b.ranked && r.pre.active() && !ranks_loaded {
+                        return Some("The preflop filter needs the rank table — build it once in Settings".into());
                     }
                     if self.dbl && (nb > 0) != (nb2 > 0) {
                         return Some("Double-board ranges need both boards set (or both empty)".into());
@@ -492,15 +645,23 @@ impl Calc {
         None
     }
 
-    pub fn equity_query(&self, trials: u64, maxenum: u64, build_ranks: bool) -> String {
-        let players: Vec<String> = self.players.iter().map(|p| player_spec(p, self.dbl)).collect();
+    /// the table (players, boards, dead cards) as request parameters
+    pub fn table_query(&self) -> String {
+        let players: Vec<String> = self.players.iter().map(|p| player_spec(p, self.boards())).collect();
         format!(
-            "players={}&board={}&board2={}&dead={}&double={}&trials={trials}&maxenum={maxenum}&buildranks={}&seed=3141592",
+            "players={}&board={}&board2={}&dead={}&double={}",
             enc(&players.join(",")),
             cards_str(&self.board),
             if self.dbl { cards_str(&self.board2) } else { String::new() },
             cards_str(&self.dead),
             u8::from(self.dbl),
+        )
+    }
+
+    pub fn equity_query(&self, trials: u64, maxenum: u64, build_ranks: bool, runouts: u32) -> String {
+        format!(
+            "{}&trials={trials}&maxenum={maxenum}&buildranks={}&runouts={runouts}&seed=3141592",
+            self.table_query(),
             u8::from(build_ranks),
         )
     }
@@ -525,33 +686,35 @@ fn fmt_num(v: f64) -> String {
     if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") }
 }
 
-pub fn player_spec(p: &Player, dbl: bool) -> String {
+pub fn player_spec(p: &Player, b: Boards) -> String {
     match p.mode {
         Mode::Random => "random".into(),
-        Mode::Range => {
-            let [f, t] = p.chain;
-            let b = |x: Band| format!("{}-{}", fmt_num(x.lo), fmt_num(x.hi));
-            let mut s = String::new();
-            if !dbl && t.active() {
-                s = format!("{}>{}>", b(f), b(t));
-            } else if !dbl && f.active() {
-                s = format!("{}>", b(f));
-            }
-            s + &b(Band { lo: p.lo, hi: p.hi })
-        }
+        Mode::Range => p.range.spec(b),
         Mode::Hand => cards_str(&p.cards),
     }
 }
 
-pub fn player_label(p: &Player, dbl: bool) -> String {
+pub fn player_label(p: &Player, b: Boards) -> String {
     match p.mode {
         Mode::Random => "Random hand".into(),
-        Mode::Range => {
-            let chained = !dbl && (p.chain[0].active() || p.chain[1].active());
-            format!("{}–{} pct{}", fmt_num(p.lo), fmt_num(p.hi), if chained { " (chained)" } else { "" })
-        }
+        Mode::Range => p.range.label(b),
         Mode::Hand => cards_str(&p.cards),
     }
+}
+
+/// is `term` one of the comma-separated alternatives of `text`?
+pub fn has_term(text: &str, term: &str) -> bool {
+    text.split([',', '|']).any(|t| t.trim().eq_ignore_ascii_case(term))
+}
+
+/// add `term` as an alternative, or take it out again
+pub fn toggle_term(text: &str, term: &str) -> String {
+    let had = has_term(text, term);
+    let mut v: Vec<&str> = text.split([',', '|']).map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case(term)).collect();
+    if !had {
+        v.push(term);
+    }
+    v.join(", ")
 }
 
 pub fn cards_str(cards: &[Card]) -> String {
@@ -666,12 +829,46 @@ mod tests {
         c.set_mode(1, Mode::Range);
         assert!(c.validate(false).unwrap().contains("rank table"));
         assert_eq!(c.validate(true), None);
-        let p = &mut c.players[1];
-        p.lo = 40.0;
-        p.chain = [Band { lo: 0.0, hi: 50.0 }, Band::FULL];
-        assert_eq!(player_spec(&c.players[1], false), "0-50>40-100");
-        assert_eq!(player_spec(&c.players[1], true), "40-100");
-        assert!(c.equity_query(1000, 10, true).starts_with("players=AhAdKcKd7c%2C0-50%3E40-100&board=&"));
+        c.players[1].range = Range { lo: 40.0, chain: [Band { lo: 0.0, hi: 50.0 }, Band::FULL], ..Range::default() };
+        // the flop band means nothing until the turn is out
+        assert_eq!(player_spec(&c.players[1], c.boards()), "40-100");
+        c.set_boards(&ids("Qh7d2s9c"), &[]);
+        assert_eq!(player_spec(&c.players[1], c.boards()), "0-50>40-100");
+        assert!(c.equity_query(1000, 10, true, 1176).starts_with("players=AhAdKcKd7c%2C0-50%3E40-100&board=Qh7d2s9c&"));
+        c.set_double(true);
+        assert_eq!(player_spec(&c.players[1], c.boards()), "40-100");
+    }
+
+    #[test]
+    fn range_filters() {
+        let mut c = Calc::default();
+        deal(&mut c, "AhAdKcKd7c");
+        c.set_mode(1, Mode::Range);
+        c.players[1].range = Range { pre: Band { lo: 60.0, hi: 100.0 }, start: " AA:ds, KK ".into(), made: "set,nfd".into(), ..Range::default() };
+        // no board: only the starting hands apply
+        assert_eq!(player_spec(&c.players[1], c.boards()), "[;AA:ds, KK]0-100");
+        assert_eq!(c.validate(true), None);
+        c.set_boards(&ids("Qh7d2s"), &[]);
+        let spec = player_spec(&c.players[1], c.boards());
+        assert_eq!(spec, "[60-100;AA:ds, KK]0-100{set,nfd}");
+        assert!(plo5::api::parse_player_spec(&spec).is_ok());
+        assert_eq!(c.players[1].range.label(c.boards()), "top 40% preflop · AA:ds, KK · set,nfd");
+        assert!(c.players[1].range.narrowed(c.boards()));
+        assert!(c.validate(false).unwrap().contains("preflop filter needs the rank table"));
+        assert_eq!(c.validate(true), None);
+        c.players[1].range.made = "sets".into();
+        assert!(c.validate(true).unwrap().contains("“sets” is not a hand type"));
+        c.players[1].range.start = "fd".into();
+        assert!(c.validate(true).unwrap().contains("depends on the board"));
+        assert_eq!(Range::default().label(Boards::ALL), "any hand");
+    }
+
+    #[test]
+    fn chips_toggle_terms() {
+        assert_eq!(toggle_term("", "AA"), "AA");
+        assert_eq!(toggle_term("AA", "ds"), "AA, ds");
+        assert_eq!(toggle_term("AA:ss, ds ,KK", "DS"), "AA:ss, KK");
+        assert!(has_term("AA, ds", "ds") && !has_term("AA:ds", "ds"));
     }
 
     #[test]
@@ -684,5 +881,19 @@ mod tests {
         assert_eq!(c.players[0].cards, [Some(1), None, Some(2), None, None]);
         assert_eq!(c.players.len(), 2);
         assert_eq!(c.board, [None, Some(3), Some(4), None, None]);
+    }
+
+    /// what one version saves, it can read back; and state from before the
+    /// range filters existed (the test above) still loads
+    #[test]
+    fn ranges_survive_saving() {
+        let mut c = Calc::default();
+        c.set_mode(0, Mode::Range);
+        let r = Range { lo: 30.0, hi: 90.0, pre: Band { lo: 50.0, hi: 100.0 }, start: "rundown".into(), made: "wrap".into(), ..Range::default() };
+        c.players[0].range = r.clone();
+        let text = serde_json::to_string(&c.saved()).unwrap();
+        assert_eq!(Calc::revive(serde_json::from_str(&text).unwrap()).players[0].range, r);
+        let bad = Range { lo: -5.0, hi: 900.0, start: "x".repeat(5000), ..Range::default() }.sane();
+        assert_eq!((bad.lo, bad.hi, bad.start.len()), (0.0, 100.0, 0));
     }
 }

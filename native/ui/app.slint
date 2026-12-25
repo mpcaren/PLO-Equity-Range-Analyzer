@@ -1,25 +1,31 @@
 // PLO5 Equity Lab — native window: sidebar, views, and the overlay layers
-// (flying cards, the gliding slot ring, the hand-type modal, toasts).
+// (flying cards, the gliding slot ring, dialogs, toasts).
 
 import "fonts/Inter-Regular.ttf";
 import "fonts/Inter-SemiBold.ttf";
 import "fonts/Inter-Bold.ttf";
 
-import { Data, Theme, Motion, Ease, HtSeg, HtRow, Flight, Toast, PlayerData, Preset, DonutSeg, LegendRow } from "data.slint";
+import { Data, Theme, Motion, Ease, HtSeg, HtRow, Flight, Toast, PlayerData, Preset, DonutSeg, LegendRow, RangeItem, TypeHelp, NextCell, Curve } from "data.slint";
 import { Icon, IconKind } from "icons.slint";
 import { PlayingCard } from "cards.slint";
-import { HtBar, IconBtn } from "widgets.slint";
+import { KeyFocus } from "widgets.slint";
+import { AnalysisModal, RangesModal, TypesModal } from "dialogs.slint";
 import { CalculatorView, FadeIn } from "calculator.slint";
 import { EquityTrainerView, StackOffTrainerView } from "trainer.slint";
 import { SettingsView } from "settings.slint";
 
-export { Data, Theme, Motion, HtSeg, HtRow, Flight, Toast, PlayerData, Preset, DonutSeg, LegendRow }
+export { Data, Theme, Motion, HtSeg, HtRow, Flight, Toast, PlayerData, Preset, DonutSeg, LegendRow, RangeItem, TypeHelp, NextCell, Curve }
 
 component NavItem inherits Rectangle {
     in property <IconKind> icon;
     in property <string> label;
     in property <bool> on;
     callback clicked();
+    accessible-role: tab;
+    accessible-label: label;
+    accessible-item-selectable: true;
+    accessible-item-selected: on;
+    accessible-action-default => { root.clicked(); }
     width: 66px;
     height: 62px;
     VerticalLayout {
@@ -45,6 +51,7 @@ component NavItem inherits Rectangle {
             animate color { duration: Motion.fast; }
         }
     }
+    KeyFocus { ring-radius: 14px; activated => { root.clicked(); } }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
@@ -61,69 +68,6 @@ component ViewSlot inherits Rectangle {
         y: root.on ? 0px : 14px;
         animate y { duration: Motion.med; easing: Ease.smooth; }
         @children
-    }
-}
-
-component HtModal inherits Rectangle {
-    property <bool> on: false;
-    Timer { interval: 1ms; running: !root.on; triggered => { root.on = true; } }
-    background: #030605a0;
-    opacity: on ? 1 : 0;
-    animate opacity { duration: Motion.fade; }
-    TouchArea { clicked => { Data.ht-open = false; } }
-    Rectangle {
-        width: min(940px, root.width - 60px);
-        height: min(card.preferred-height, root.height - 60px);
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2 + (root.on ? 0px : 24px);
-        animate y { duration: Motion.med; easing: Ease.spring; }
-        border-radius: 20px;
-        background: @linear-gradient(180deg, #17221d 0%, #111915 100%);
-        border-width: 1px;
-        border-color: Theme.line2;
-        drop-shadow-blur: 60px;
-        drop-shadow-color: #000000e0;
-        clip: true;
-        TouchArea { }  // swallow clicks inside the card
-        card := VerticalLayout {
-            padding: 22px;
-            spacing: 14px;
-            HorizontalLayout {
-                Text { text: "Hand type distribution"; color: Theme.text; font-size: 16px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
-                IconBtn { icon: IconKind.x; clicked => { Data.ht-open = false; } }
-            }
-            Text { text: "How often each player's best hand at showdown lands in each category, given the current board."; color: Theme.text3; font-size: 13px; wrap: word-wrap; }
-            HorizontalLayout {
-                spacing: 14px;
-                for name[i] in ["High Card", "Pair", "Two Pair", "Trips", "Straight", "Flush", "Full House", "Quads", "Straight Flush"]: HorizontalLayout {
-                    spacing: 6px;
-                    Rectangle { width: 10px; height: 10px; border-radius: 3px; background: Theme.cat-colors[i]; y: (parent.height - self.height) / 2; }
-                    Text { text: name; color: Theme.text2; font-size: 11.5px; }
-                }
-            }
-            for board[b] in Data.ht-double ? 2 : 1: bsec := VerticalLayout {
-                spacing: 9px;
-                property <[HtRow]> rows: b == 0 ? Data.ht-rows : Data.ht-rows-b;
-                if Data.ht-double: Text { text: b == 0 ? "BOARD A" : "BOARD B"; color: Theme.text2; font-size: 12px; font-weight: 600; letter-spacing: 1px; }
-                for r in bsec.rows: HorizontalLayout {
-                    spacing: 12px;
-                    Text { text: r.who; color: r.color; font-size: 13px; font-weight: 700; width: 40px; vertical-alignment: center; }
-                    HtBar { height: 24px; segs: r.segs; labels: true; horizontal-stretch: 1; }
-                }
-                // the numbers
-                HorizontalLayout {
-                    padding-top: 6px;
-                    Text { text: ""; width: 40px; }
-                    for name in ["High", "Pair", "2 Pair", "Trips", "Straight", "Flush", "Full", "Quads", "St Flush"]: Text {
-                        text: name; color: Theme.text3; font-size: 11.5px; font-weight: 600; horizontal-alignment: right; horizontal-stretch: 1;
-                    }
-                }
-                for r in bsec.rows: HorizontalLayout {
-                    Text { text: r.who; color: r.color; font-size: 11.5px; font-weight: 700; width: 40px; }
-                    for v in r.vals: Text { text: v; color: Theme.text2; font-size: 11.5px; horizontal-alignment: right; horizontal-stretch: 1; }
-                }
-            }
-        }
     }
 }
 
@@ -158,7 +102,6 @@ export component AppWindow inherits Window {
     fs := FocusScope {
         init => { self.focus(); }
         key-pressed(e) => {
-            if (e.text == Key.Escape && Data.ht-open) { Data.ht-open = false; return accept; }
             if (e.modifiers.control && (e.text == "1" || e.text == "2" || e.text == "3" || e.text == "4")) {
                 Data.view = e.text.to-float() - 1;
                 Data.view-changed(Data.view);
@@ -183,13 +126,15 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         alignment: center;
                         padding-bottom: 12px;
-                        Image { source: @image-url("assets/logo.svg"); width: 34px; height: 34px; }
+                        Image { accessible-role: none; source: @image-url("assets/logo.svg"); width: 34px; height: 34px; }
                     }
                     HorizontalLayout {
                         alignment: center;
                         Rectangle {
                             width: 66px;
                             height: 4 * 62px + 3 * 6px;
+                            accessible-role: tab-list;
+                            accessible-label: "Views";
                             // the selection pill glides between items
                             Rectangle {
                                 y: Data.view * 68px;
@@ -247,6 +192,9 @@ export component AppWindow inherits Window {
                             horizontal-alignment: center;
                         }
                     }
+                    accessible-role: button;
+                    accessible-label: "Engine status: " + (Data.rank-busy ? "building the rank table" : Data.ncpu + " threads ready");
+                    accessible-action-default => { Data.view = 3; Data.view-changed(3); }
                     st-ta := TouchArea { mouse-cursor: pointer; clicked => { Data.view = 3; Data.view-changed(3); } }
                 }
             }
@@ -303,7 +251,9 @@ export component AppWindow inherits Window {
         drop-shadow-offset-y: 10px;
     }
 
-    if Data.ht-open: HtModal { width: root.width; height: root.height; }
+    if Data.an-open: AnalysisModal { width: root.width; height: root.height; }
+    if Data.ranges-open: RangesModal { width: root.width; height: root.height; }
+    if Data.types-open: TypesModal { width: root.width; height: root.height; }
 
     // toasts, bottom right
     VerticalLayout {
@@ -328,7 +278,7 @@ export component AppWindow inherits Window {
                         padding: 10px;
                         padding-left: 14px;
                         padding-right: 14px;
-                        Text { text: t.text; color: t.kind == 2 ? #fecaca : Theme.text; font-size: 12.5px; font-weight: 600; }
+                        Text { accessible-live-region: polite; text: t.text; color: t.kind == 2 ? #fecaca : Theme.text; font-size: 12.5px; font-weight: 600; }
                     }
                 }
             }

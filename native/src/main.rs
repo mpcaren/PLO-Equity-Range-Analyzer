@@ -2,23 +2,29 @@
 // interface. No browser engine.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod analysis;
 mod anim;
 mod calc;
 mod engine_host;
 mod persist;
 mod platform;
+#[cfg(all(test, debug_assertions))]
+mod ui_tests;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use plo5::api::Presets;
+use plo5::handtypes::{HandExpr, Scope, HELP};
 use serde_json::Value;
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use anim::{Anim, Rect, SlotKey};
-use calc::{Calc, Mode, Pick, Slot, Zone};
+use analysis::Analysis;
+use calc::{Band, Boards, Calc, Mode, Pick, Range, SavedRange, Slot, Zone};
 use engine_host::{EngineHost, Reply};
 use persist::{Paths, State};
 
@@ -26,6 +32,10 @@ slint::include_modules!();
 
 const CAT_COLORS: [u32; 9] = [0x64748b, 0x60a5fa, 0x22d3ee, 0x34d399, 0xa3e635, 0xfacc15, 0xfb923c, 0xf472b6, 0xc084fc];
 const PLAYER_COLORS: [u32; 6] = [0x5cb2ff, 0xff7a93, 0xffc65c, 0xb38cff, 0x3fe0c5, 0xa6e35e];
+/// the event loop ran, but no window appeared
+static NO_WINDOW: AtomicBool = AtomicBool::new(false);
+/// the trainer's choices for the hands played preflop
+const TRAINER_PRE: [u32; 4] = [100, 70, 50, 30];
 const STREETS: [&str; 5] = ["flop", "flop", "flop", "turn", "river"];
 
 fn rgb(c: u32) -> Color {
@@ -110,6 +120,8 @@ struct SprQuiz {
     token: u64,
     q: Option<Value>,
     choice: Option<bool>,
+    /// everyone plays the top this-many percent preflop
+    pre: u32,
     started: bool,
 }
 
@@ -151,6 +163,24 @@ struct App {
     m_hidden: Rc<VecModel<bool>>,
     m_donut: Rc<VecModel<DonutSeg>>,
     last_active: Option<Slot>,
+    analysis: Analysis,
+    /// the player whose range the saved-range dialog is for
+    ranges_for: u32,
+    renderer: platform::Renderer,
+}
+
+/// ranges to start from, shown after the user's own
+fn example_ranges() -> Vec<SavedRange> {
+    let r = |name: &str, pre: f64, start: &str, made: &str| SavedRange {
+        name: name.into(),
+        range: Range { pre: Band { lo: 100.0 - pre, hi: 100.0 }, start: start.into(), made: made.into(), ..Range::default() },
+    };
+    vec![
+        r("Aces", 100.0, "AA", ""),
+        r("Double-suited rundowns", 100.0, "rundown:ds", ""),
+        r("Plays 30% and hits the board", 30.0, "", "2p+, nfd, wrap"),
+        r("Big draws, nothing made yet", 100.0, "", "(nfd, bigwrap):!2p+"),
+    ]
 }
 
 thread_local! {
@@ -195,7 +225,12 @@ impl App {
             return None;
         }
         let (t, m) = self.preset();
-        Some(self.calc.equity_query(t, m, self.state.settings.build_ranks))
+        Some(self.calc.equity_query(t, m, self.state.settings.build_ranks, self.runouts()))
+    }
+
+    /// runouts used to rank hands on a flop
+    fn runouts(&self) -> u32 {
+        if self.state.settings.exact_flops { plo5::FLOP_RUNOUTS as u32 } else { 100 }
     }
 
     fn toast(&mut self, text: impl Into<String>, kind: i32) {
@@ -250,6 +285,7 @@ impl App {
         let ui = self.ui();
         let d = ui.global::<Data>();
         let calc = &self.calc;
+        let boards = calc.boards();
         let key = self.run_key();
         let stale = self.run.result.is_some() && key != self.run.key;
 
@@ -268,14 +304,21 @@ impl App {
                 id: p.id as i32,
                 mode: p.mode as i32,
                 cards: ModelRc::from(cards),
-                lo: p.lo as i32,
-                hi: p.hi as i32,
-                flo: p.chain[0].lo as i32,
-                fhi: p.chain[0].hi as i32,
-                tlo: p.chain[1].lo as i32,
-                thi: p.chain[1].hi as i32,
+                lo: p.range.lo as i32,
+                hi: p.range.hi as i32,
+                plo: p.range.pre.lo as i32,
+                phi: p.range.pre.hi as i32,
+                flo: p.range.chain[0].lo as i32,
+                fhi: p.range.chain[0].hi as i32,
+                tlo: p.range.chain[1].lo as i32,
+                thi: p.range.chain[1].hi as i32,
+                start: p.range.start.clone().into(),
+                start_err: HandExpr::parse(&p.range.start, Scope::Start).err().unwrap_or_default().into(),
+                made: p.range.made.clone().into(),
+                made_err: HandExpr::parse(&p.range.made, Scope::Board).err().unwrap_or_default().into(),
+                combos: SharedString::new(),
                 filters_open: p.filters_open,
-                chained: !calc.dbl && (p.chain[0].active() || p.chain[1].active()),
+                narrowed: p.range.narrowed(boards),
                 selected: calc.sel_p == pi,
                 has_res: false,
                 equity: 0.0,
@@ -293,6 +336,9 @@ impl App {
                 pd.win = g("win");
                 pd.tie = g("tie");
                 pd.ci = g("ci95");
+                if let (false, Some(n)) = (stale, r.get("combos").and_then(|a| a.get(k)).and_then(Value::as_u64)) {
+                    pd.combos = format!("{} hand{}", fmt_int(n), if n == 1 { "" } else { "s" }).into();
+                }
                 pd.pct = r.get("pct").and_then(|a| a.get(k)).and_then(Value::as_f64).map_or(-1.0, |v| v as f32);
                 if let Some(h) = r.get("handType").and_then(|a| a.get(k)).and_then(Value::as_array) {
                     let mut x = 0.0;
@@ -345,7 +391,13 @@ impl App {
                 }
             }
         }
-        d.set_nplayers(calc.players.len() as i32);
+        if d.get_nplayers() != calc.players.len() as i32 {
+            d.set_nplayers(calc.players.len() as i32);
+            let tabs: Vec<SharedString> = (1..=calc.players.len()).map(|i| format!("P{i}").into()).collect();
+            d.set_player_tabs(ModelRc::new(VecModel::from(tabs)));
+        }
+        d.set_nboard(boards.single as i32);
+        d.set_ranked(boards.ranked);
 
         // ---- boards, dead cards, deck
         let put = |m: &Rc<VecModel<i32>>, cards: &[calc::Card]| {
@@ -476,7 +528,7 @@ impl App {
                 .enumerate()
                 .map(|(i, p)| LegendRow {
                     who: format!("P{}", i + 1).into(),
-                    what: calc::player_label(p, calc.dbl).into(),
+                    what: calc::player_label(p, boards).into(),
                     val: format!("{:.1}%", eq.get(i).copied().unwrap_or(0.0)).into(),
                     color: rgb(PLAYER_COLORS[i]),
                 })
@@ -717,7 +769,8 @@ impl App {
         self.pct_token += 1;
         let tok = self.pct_token;
         let q = format!(
-            "pct={}&board={}&board2={}",
+            "runouts={}&pct={}&board={}&board2={}",
+            self.runouts(),
             self.state_pct(),
             if nb >= 3 { b } else { String::new() },
             if nb >= 3 && nb2 >= 3 { b2 } else { String::new() }
@@ -758,7 +811,8 @@ impl App {
         self.eq_hand = None;
         self.eq_err.clear();
         let q = format!(
-            "target={target}&board={}&board2={}&double={}",
+            "runouts={}&target={target}&board={}&board2={}&double={}",
+            self.runouts(),
             self.calc.board_str(),
             self.calc.board2_str(),
             u8::from(self.calc.dbl)
@@ -849,7 +903,7 @@ impl App {
                 format!(
                     "P{} {:<18} equity {:.2}%  {} {:.2}%  tie {:.2}%",
                     i + 1,
-                    calc::player_spec(p, self.calc.dbl),
+                    calc::player_spec(p, self.calc.boards()),
                     eq.get(i).copied().unwrap_or(0.0),
                     if dbl { "scoop" } else { "win" },
                     win.get(i).copied().unwrap_or(0.0),
@@ -1091,7 +1145,93 @@ impl App {
         s.build_ranks = d.get_build_ranks();
         s.four_color = ui.global::<Theme>().get_four_color();
         s.reduced_motion = ui.global::<Motion>().get_reduced();
+        s.exact_flops = d.get_exact_flops();
+        s.trainer_pre = d.get_s_pre_sel().clamp(0, TRAINER_PRE.len() as i32 - 1) as usize;
         self.persist();
+        self.changed();
+    }
+
+    fn sync_renderer(&self) {
+        use platform::{Mode, Renderer::*};
+        let ui = self.ui();
+        let d = ui.global::<Data>();
+        let mode = Mode::from_index(self.state.settings.renderer);
+        d.set_gfx_mode(self.state.settings.renderer.min(2) as i32);
+        d.set_gfx_now(self.renderer.describe().into());
+        d.set_gfx_restart(match self.renderer {
+            Env => false,
+            Gpu => mode == Mode::Software,
+            Software => mode != Mode::Software,
+            Fallback { .. } => mode == Mode::Gpu,
+        });
+    }
+
+    fn restart(&mut self) {
+        self.persist();
+        if platform::spawn_self(false) {
+            let _ = slint::quit_event_loop();
+        } else {
+            self.toast("Could not restart. Close and reopen the app.", 2);
+        }
+    }
+
+    /* ---------------- ranges ---------------- */
+
+    fn edit_range(&mut self, row: i32, f: impl FnOnce(&mut Range)) {
+        if let Some(p) = self.player_of_row(row) {
+            f(&mut self.calc.players[p].range);
+            self.changed();
+        }
+    }
+
+    fn all_ranges(&self) -> Vec<SavedRange> {
+        self.state.ranges.iter().cloned().chain(example_ranges()).collect()
+    }
+
+    fn range_player(&self) -> Option<usize> {
+        self.calc.players.iter().position(|p| p.id == self.ranges_for)
+    }
+
+    fn sync_ranges(&self) {
+        let ui = self.ui();
+        let d = ui.global::<Data>();
+        let mine = self.state.ranges.len();
+        let items: Vec<RangeItem> = self
+            .all_ranges()
+            .iter()
+            .enumerate()
+            .map(|(i, r)| RangeItem { name: r.name.clone().into(), what: r.range.label(Boards::ALL).into(), example: i >= mine })
+            .collect();
+        d.set_ranges(ModelRc::new(VecModel::from(items)));
+        if let Some(p) = self.range_player() {
+            d.set_ranges_player(p as i32);
+            d.set_ranges_current(self.calc.players[p].range.label(Boards::ALL).into());
+        }
+    }
+
+    fn save_range(&mut self, name: &str) {
+        let name: String = name.trim().chars().filter(|c| !c.is_control()).take(60).collect();
+        let Some(p) = self.range_player().filter(|_| !name.is_empty()) else { return };
+        let r = SavedRange { name: name.clone(), range: self.calc.players[p].range.clone() };
+        let same = self.state.ranges.iter().position(|x| x.name.to_lowercase() == name.to_lowercase());
+        match same {
+            Some(i) => self.state.ranges[i] = r,
+            None => self.state.ranges.push(r),
+        }
+        self.state.ranges.sort_by_key(|r| r.name.to_lowercase());
+        self.persist();
+        self.sync_ranges();
+        self.toast(format!("{} “{name}”", if same.is_some() { "Updated" } else { "Saved" }), 1);
+    }
+
+    fn use_range(&mut self, i: usize) {
+        let (Some(p), Some(r)) = (self.range_player(), self.all_ranges().into_iter().nth(i)) else { return };
+        let pl = &mut self.calc.players[p];
+        pl.range = r.range;
+        pl.filters_open = pl.range.narrowed(Boards::ALL);
+        let ui = self.ui();
+        ui.global::<Data>().set_ranges_open(false);
+        ui.invoke_refocus();
         self.changed();
     }
 
@@ -1129,7 +1269,8 @@ impl App {
             .join(",");
         let flop = |v: &[u8]| v.iter().map(|&c| plo5::cards::card_str(c as usize)).collect::<String>();
         let q = format!(
-            "players={}&board={}&board2={}&double={}&trials=500000&maxenum=0&buildranks=1",
+            "runouts={}&players={}&board={}&board2={}&double={}&trials=500000&maxenum=0&buildranks=1",
+            self.runouts(),
             calc::enc(&players),
             flop(&self.eq.flop),
             if dbl { flop(&self.eq.flop2) } else { String::new() },
@@ -1239,7 +1380,7 @@ impl App {
     fn s_deal(&mut self) {
         let ui = self.ui();
         let d = ui.global::<Data>();
-        self.spr = SprQuiz { token: self.spr.token + 1, q: None, choice: None, started: true };
+        self.spr = SprQuiz { token: self.spr.token + 1, q: None, choice: None, pre: 100, started: true };
         let tok = self.spr.token;
         let mut rng = plo5::rng::Rng::new(seed());
         let spr_sel = [0.0, 3.0, 5.0, 7.0, 10.0][d.get_s_spr_sel().clamp(0, 4) as usize];
@@ -1266,7 +1407,9 @@ impl App {
                         }
                         Reply::Cancelled => return,
                     };
-                    let q = format!("board={board}&spr={spr}&opp={nopp}&offset={off}&pot=10");
+                    let pre = app.trainer_pre();
+                    let band = if pre < 100 { format!("&pre={}-100", 100 - pre) } else { String::new() };
+                    let q = format!("board={board}&spr={spr}&opp={nopp}&offset={off}&pot=10&runouts={}{band}", app.runouts());
                     app.host.call(
                         "/api/sprquiz",
                         q,
@@ -1277,7 +1420,10 @@ impl App {
                                     return;
                                 }
                                 match reply {
-                                    Reply::Ok(v) => app.spr.q = Some(v),
+                                    Reply::Ok(v) => {
+                                        app.spr.q = Some(v);
+                                        app.spr.pre = pre;
+                                    }
                                     Reply::Failed(e) => app.ui().global::<Data>().set_s_err(e.into()),
                                     Reply::Cancelled => {}
                                 }
@@ -1289,6 +1435,11 @@ impl App {
             }),
         );
         self.sync_spr();
+    }
+
+    /// the preflop choice in effect: it needs the rank table
+    fn trainer_pre(&self) -> u32 {
+        if self.ranks_loaded { TRAINER_PRE[self.state.settings.trainer_pre.min(TRAINER_PRE.len() - 1)] } else { 100 }
     }
 
     fn s_answer(&mut self, shove: bool) {
@@ -1323,10 +1474,11 @@ impl App {
             let opp = q["opp"].as_i64().unwrap_or(1);
             d.set_s_desc(
                 format!(
-                    "SPR {} · pot {:.0} · stacks {:.0} — {} it in with the top {:.0}% of hands{}.",
+                    "SPR {} · pot {:.0} · stacks {:.0} — {}{} it in with the top {:.0}% of their hands{}.",
                     f("spr"),
                     f("pot"),
                     f("stack"),
+                    if self.spr.pre < 100 { format!("everyone plays the top {}% preflop, and ", self.spr.pre) } else { String::new() },
                     if opp == 1 { "1 villain gets".to_string() } else { format!("{opp} villains get") },
                     f("mdf"),
                     if q["bandWidened"].as_bool().unwrap_or(false) { "*" } else { "" }
@@ -1365,27 +1517,32 @@ impl App {
 
 fn main() {
     platform::install_panic_hook();
-    let result = platform::select_renderer().and_then(|software| {
-        run().or_else(|e| {
-            if platform::fall_back_to_software(software) {
-                Ok(()) // a new copy of the app has started on the software renderer
-            } else {
-                Err(e)
-            }
-        })
+    let paths = persist::resolve();
+    let state = persist::load_state(&paths.state);
+    let dir = paths.data_dir.clone();
+    let mode = platform::Mode::from_index(state.settings.renderer);
+    let result = platform::select_renderer(mode, &dir).map_err(|e| e.to_string()).and_then(|renderer| {
+        // graphics drivers fail in many ways; a panic while the GPU starts
+        // is treated like an error
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(paths, state, renderer))) {
+            Ok(r) => r.map_err(|e| e.to_string()),
+            Err(p) if platform::trying_gpu() => Err(platform::panic_text(&*p)),
+            Err(p) => std::panic::resume_unwind(p),
+        }
     });
-    if let Err(e) = result {
-        platform::error_box("PLO5 Equity Lab", &format!("The window could not be opened.\n\n{e}"));
-        std::process::exit(1);
+    let Err(e) = result else { return platform::gpu_worked(&dir) };
+    if platform::trying_gpu() && platform::fall_back(&dir) {
+        return; // a new copy of the app has started without the GPU
     }
+    platform::error_box("PLO5 Equity Lab", &format!("The window could not be opened.\n\n{e}"));
+    std::process::exit(1);
 }
 
-fn run() -> Result<(), slint::PlatformError> {
-    let paths = persist::resolve();
-    let mut state = persist::load_state(&paths.state);
+fn run(paths: Paths, mut state: State, renderer: platform::Renderer) -> Result<(), slint::PlatformError> {
     let (threads, presets) = persist::read_config(paths.config.as_deref());
     let host = EngineHost::start(threads, presets, paths.ranks.clone());
 
+    let data_dir = paths.data_dir.clone();
     let ui = AppWindow::new()?;
     let d = ui.global::<Data>();
     let s = state.settings.clone();
@@ -1394,6 +1551,15 @@ fn run() -> Result<(), slint::PlatformError> {
     d.set_auto_calc(s.auto);
     d.set_build_ranks(s.build_ranks);
     d.set_deck_open(s.deck_open);
+    d.set_exact_flops(s.exact_flops);
+    d.set_s_pre_sel(s.trainer_pre.min(TRAINER_PRE.len() - 1) as i32);
+    let types = |scope: Scope| {
+        let v: Vec<TypeHelp> = HELP.iter().filter(|h| h.0 == scope).map(|h| TypeHelp { term: h.1.into(), meaning: h.2.into() }).collect();
+        ModelRc::new(VecModel::from(v))
+    };
+    d.set_types_hole(types(Scope::Start));
+    d.set_types_board(types(Scope::Board));
+    d.on_has_term(|text, term| calc::has_term(&text, &term));
     ui.global::<Theme>().set_four_color(s.four_color);
     ui.global::<Motion>().set_reduced(s.reduced_motion);
     d.set_presets(ModelRc::new(VecModel::from(
@@ -1466,6 +1632,9 @@ fn run() -> Result<(), slint::PlatformError> {
             m_hidden,
             m_donut,
             last_active: None,
+            analysis: Analysis::default(),
+            ranges_for: 0,
+            renderer,
         })
     });
 
@@ -1551,19 +1720,53 @@ fn run() -> Result<(), slint::PlatformError> {
         }
     }));
     d.on_set_range(|row, lo, hi| with_app(move |app| {
-        if let Some(p) = app.player_of_row(row) {
-            let pl = &mut app.calc.players[p];
-            pl.lo = lo.clamp(0, 99) as f64;
-            pl.hi = hi.clamp(1, 100) as f64;
-            app.changed();
-        }
+        app.edit_range(row, |r| (r.lo, r.hi) = (lo.clamp(0, 99) as f64, hi.clamp(1, 100) as f64));
     }));
     d.on_set_filter(|row, k, lo, hi| with_app(move |app| {
+        let b = Band { lo: lo.clamp(0, 99) as f64, hi: hi.clamp(1, 100) as f64 };
+        app.edit_range(row, |r| match k {
+            0 => r.pre = b,
+            1 => r.chain[0] = b,
+            _ => r.chain[1] = b,
+        });
+    }));
+    d.on_set_start(|row, t| with_app(move |app| app.edit_range(row, |r| r.start = t.to_string())));
+    d.on_set_made(|row, t| with_app(move |app| app.edit_range(row, |r| r.made = t.to_string())));
+    d.on_toggle_term(|row, board, term| with_app(move |app| {
+        app.edit_range(row, |r| {
+            let text = if board { &mut r.made } else { &mut r.start };
+            *text = calc::toggle_term(text, &term);
+        });
+    }));
+    d.on_done_typing(|| with_app(|app| app.ui().invoke_refocus()));
+    d.on_open_ranges(|row| with_app(move |app| {
         if let Some(p) = app.player_of_row(row) {
-            app.calc.players[p].chain[k.clamp(0, 1) as usize] = calc::Band { lo: lo.clamp(0, 99) as f64, hi: hi.clamp(1, 100) as f64 };
-            app.changed();
+            app.ranges_for = app.calc.players[p].id;
+            app.sync_ranges();
+            app.ui().global::<Data>().set_ranges_open(true);
         }
     }));
+    d.on_use_range(|i| with_app(move |app| app.use_range(i as usize)));
+    d.on_save_range(|name| with_app(move |app| app.save_range(&name)));
+    d.on_delete_range(|i| with_app(move |app| {
+        if (i as usize) < app.state.ranges.len() {
+            let r = app.state.ranges.remove(i as usize);
+            app.persist();
+            app.sync_ranges();
+            app.toast(format!("Deleted “{}”", r.name), 0);
+        }
+    }));
+    d.on_analyse(|tab| with_app(move |app| app.analyse(tab)));
+    d.on_analysis_player(|p| with_app(move |app| {
+        app.ui().global::<Data>().set_an_player(p);
+        app.sync_analysis();
+    }));
+    d.on_gfx_changed(|mode| with_app(move |app| {
+        app.state.settings.renderer = mode.clamp(0, 2) as usize;
+        app.persist();
+        app.sync_renderer();
+    }));
+    d.on_restart(|| with_app(|app| app.restart()));
     d.on_toggle_filters(|row| with_app(move |app| {
         if let Some(p) = app.player_of_row(row) {
             let f = &mut app.calc.players[p].filters_open;
@@ -1728,8 +1931,23 @@ fn run() -> Result<(), slint::PlatformError> {
         app.sync_spr();
     }));
 
+    // is the window up? The event loop runs either way: on Linux, Slint keeps
+    // it going when the window cannot be created
+    let dir = data_dir;
+    let weak = ui.as_weak();
+    Timer::single_shot(platform::SETTLED, move || {
+        use raw_window_handle::HasWindowHandle;
+        if weak.upgrade().is_some_and(|ui| ui.window().window_handle().window_handle().is_ok()) {
+            platform::gpu_worked(&dir);
+        } else {
+            NO_WINDOW.store(true, Ordering::SeqCst);
+            let _ = slint::quit_event_loop();
+        }
+    });
+
     // first paint
     with_app(|app| {
+        app.sync_renderer();
         app.sync();
         app.sync_quiz();
         app.sync_spr();
@@ -1743,5 +1961,9 @@ fn run() -> Result<(), slint::PlatformError> {
         }
     });
 
-    ui.run()
+    ui.run()?;
+    if NO_WINDOW.load(Ordering::SeqCst) {
+        return Err("the window did not appear".into());
+    }
+    Ok(())
 }

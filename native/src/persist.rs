@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use plo5::api::Presets;
 use serde::{Deserialize, Serialize};
 
-use crate::calc::Saved;
+use crate::calc::{Saved, SavedRange};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,11 +19,17 @@ pub struct Settings {
     pub reduced_motion: bool,
     pub view: usize,
     pub deck_open: bool,
+    /// rank flops over every runout instead of a sample
+    pub exact_flops: bool,
+    /// stack-off trainer: which hands are played preflop (index)
+    pub trainer_pre: usize,
+    /// 0 automatic, 1 GPU, 2 software (see platform.rs)
+    pub renderer: usize,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { precision: 1, auto: true, build_ranks: true, four_color: true, reduced_motion: false, view: 0, deck_open: true }
+        Settings { precision: 1, auto: true, build_ranks: true, four_color: true, reduced_motion: false, view: 0, deck_open: true, exact_flops: true, trainer_pre: 2, renderer: 0 }
     }
 }
 
@@ -45,6 +51,7 @@ pub struct State {
     pub settings: Settings,
     pub calc: Option<Saved>,
     pub stats: TrainerStats,
+    pub ranges: Vec<SavedRange>,
 }
 
 pub struct Paths {

@@ -8,15 +8,33 @@ export struct HtRow { who: string, color: color, segs: [HtSeg], vals: [string] }
 export struct Flight { card: int, x: length, y: length, w: length, h: length }
 export struct Toast { id: int, text: string, kind: int }
 export struct Preset { name: string, sub: string }
+export struct RangeItem { name: string, what: string, example: bool }
+export struct TypeHelp { term: string, meaning: string }
+// one card of the next-card map; `out` = it cannot come
+export struct NextCell { card: int, out: bool, eq: float, delta: float, fill: color, ink: color }
+export struct Curve {
+    who: string, what: string, color: color,
+    path: string,         // on a plot-w x plot-h grid
+    label-y: length,
+    mean: float,
+    vals: [float],        // equity at 0..100% of the way down the range
+    shares: [string],     // part of the range by equity: 80+, 60+, 40+, 20+, less
+}
 
 export struct PlayerData {
     id: int,
     mode: int,            // 0 hand, 1 range, 2 random
     cards: [int],         // 5 slots, -1 = empty
     lo: int, hi: int,
+    plo: int, phi: int,   // earlier streets' bands: preflop, flop, turn
     flo: int, fhi: int, tlo: int, thi: int,
+    start: string,        // starting-hand types, and what is wrong with them
+    start-err: string,
+    made: string,         // hand types on the board, likewise
+    made-err: string,
+    combos: string,       // "12,345 hands" left in the range
     filters-open: bool,
-    chained: bool,
+    narrowed: bool,       // some filter is in effect
     selected: bool,
     has-res: bool,
     equity: float, win: float, tie: float, ci: float,
@@ -85,6 +103,7 @@ export global Data {
     in-out property <bool> auto-calc: true;
     in-out property <bool> build-ranks: true;
     in-out property <bool> deck-open: true;
+    in-out property <bool> exact-flops: true;
     in property <[Preset]> presets;
 
     /* ---- engine ---- */
@@ -95,6 +114,9 @@ export global Data {
     in property <string> config-path;
     in property <string> engine-name;
     in property <string> version;
+    in-out property <int> gfx-mode;      // 0 automatic, 1 GPU, 2 software
+    in property <string> gfx-now;
+    in property <bool> gfx-restart;      // the choice needs a restart
     in property <bool> rank-busy;
     in property <float> rank-frac;
     in property <string> rank-eta;
@@ -133,7 +155,33 @@ export global Data {
     in property <[HtRow]> ht-rows;
     in property <[HtRow]> ht-rows-b;
     in property <bool> ht-double;
-    in-out property <bool> ht-open;
+    in property <int> nboard;            // cards on the single board
+    in property <bool> ranked;           // hands are ranked on a board
+    in property <[string]> player-tabs: ["P1", "P2"];
+
+    /* ---- analysis window ---- */
+    in-out property <bool> an-open;
+    in-out property <int> an-tab;        // 0 hand types, 1 next card, 2 equity graph
+    in-out property <int> an-player;
+    in property <bool> an-busy;
+    in property <float> an-progress;
+    in property <string> an-msg;         // why there is nothing to show
+    in property <[NextCell]> next-cells;
+    in property <string> next-summary;
+    in property <string> next-scale;     // the change at full colour
+    in property <float> next-now;
+    in property <[Curve]> curves;
+    out property <length> plot-w: 560px;
+    out property <length> plot-h: 260px;
+
+    /* ---- saved ranges, hand-type help ---- */
+    in-out property <bool> ranges-open;
+    in property <int> ranges-player;
+    in property <string> ranges-current;
+    in property <[RangeItem]> ranges;
+    in-out property <bool> types-open;
+    in property <[TypeHelp]> types-hole;
+    in property <[TypeHelp]> types-board;
 
     in-out property <int> pct-q: 30;
     in property <string> pct-street: "preflop";
@@ -186,6 +234,7 @@ export global Data {
     in-out property <int> s-spr-sel;    // 0 mixed
     in-out property <int> s-opp-sel;
     in-out property <float> s-margin: 5;
+    in-out property <int> s-pre-sel: 2;  // hands played preflop: any, top 70, 50, 30%
     in property <int> s-num;
     in property <bool> s-loading;
     in property <string> s-err;
@@ -212,7 +261,20 @@ export global Data {
     callback key(string, bool, bool) -> bool;   // text, ctrl, shift -> handled
     callback set-mode(int, int);
     callback set-range(int, int, int);
-    callback set-filter(int, int, int, int);
+    callback set-filter(int, int, int, int);    // row, street (0 preflop), lo, hi
+    callback set-start(int, string);
+    callback set-made(int, string);
+    callback toggle-term(int, bool, string);    // row, on the board?, term
+    pure callback has-term(string, string) -> bool;
+    callback done-typing();
+    callback open-ranges(int);
+    callback use-range(int);
+    callback delete-range(int);
+    callback save-range(string);
+    callback analyse(int);                      // open the analysis window on a tab
+    callback analysis-player(int);
+    callback gfx-changed(int);
+    callback restart();
     callback toggle-filters(int);
     callback remove-player(int);
     callback clear-player(int);

@@ -12,6 +12,12 @@ export global Suits {
         "M 50 0 C 50 0 0 36 0 60 C 0 76 12 86 26 86 C 36 86 43 81 47 74 C 46 85 42 93 33 100 L 67 100 C 58 93 54 85 53 74 C 57 81 64 86 74 86 C 88 86 100 76 100 60 C 100 36 50 0 50 0 Z",
     ];
     out property <[string]> ranks: ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"];
+    out property <[string]> rank-names: ["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "jack", "queen", "king", "ace"];
+    out property <[string]> suit-names: ["clubs", "diamonds", "hearts", "spades"];
+    // "ace of spades", for screen readers
+    public pure function name(card: int) -> string {
+        return rank-names[floor(card / 4)] + " of " + suit-names[mod(card, 4)];
+    }
 }
 
 export component SuitShape inherits Path {
@@ -28,6 +34,8 @@ export component SuitShape inherits Path {
 export component PlayingCard inherits Rectangle {
     in property <int> card;
     in property <bool> compact;
+    accessible-role: image;
+    accessible-label: Suits.name(card);
     property <int> suit: mod(card, 4);
     property <int> rank: floor(card / 4);
     property <color> ink: Theme.ink(suit);
@@ -44,6 +52,7 @@ export component PlayingCard inherits Rectangle {
         alignment: center;
         spacing: 3px;
         Text {
+            accessible-role: none;
             text: Suits.ranks[root.rank];
             color: root.ink;
             font-size: root.width * 0.44;
@@ -56,6 +65,7 @@ export component PlayingCard inherits Rectangle {
         }
     }
     if !compact: Text {
+        accessible-role: none;
         x: root.width * 0.1;
         y: root.width * 0.03;
         text: Suits.ranks[root.rank];
@@ -92,6 +102,11 @@ export component CardSlot inherits Rectangle {
     in property <string> placeholder;
     property <bool> is-active: Data.active-zone == zone && Data.active-i == i && (zone != 0 || Data.active-p == p);
     property <bool> show-card: card >= 0 && !Data.hidden[card];
+    accessible-role: button;
+    accessible-label: (zone == 0 ? "Player " + (p + 1) + " card " + (i + 1) : zone == 3 ? "Dead card " + (i + 1)
+        : (zone == 2 ? "Board B " : "Board ") + (i < 3 ? "flop card " + (i + 1) : i == 3 ? "turn" : "river"))
+        + ": " + (card >= 0 ? Suits.name(card) : "empty") + (is-active ? ", next to be dealt" : "");
+    accessible-action-default => { Data.focus-slot(root.zone, root.p, root.i); }
 
     function report() {
         Data.slot-geometry(zone, p, i, self.absolute-position.x, self.absolute-position.y, self.width, self.height);
@@ -108,6 +123,7 @@ export component CardSlot inherits Rectangle {
     animate background, border-color { duration: Motion.fast; }
 
     if card < 0 && placeholder != "": Text {
+        accessible-role: none;
         text: root.placeholder;
         color: #ffffff40;
         font-size: 9.5px;
@@ -173,6 +189,9 @@ export component Deck inherits Rectangle {
         for col in 13: cell := Rectangle {
             property <int> id: (12 - col) * 4 + (3 - row);
             property <bool> gone: Data.used[id] || Data.hidden[id];
+            accessible-role: button;
+            accessible-label: (gone ? "Take back " : "Deal ") + Suits.name(id);
+            accessible-action-default => { Data.pick(cell.id); }
             x: col * (root.cw + root.gap);
             width: root.cw;
             height: root.ch;
@@ -184,6 +203,7 @@ export component Deck inherits Rectangle {
                 background: #ffffff05;
                 animate border-color { duration: Motion.fast; }
                 Text {
+                    accessible-role: none;
                     text: Suits.ranks[floor(cell.id / 4)];
                     color: ghost-ta.has-hover ? #ffffff66 : #ffffff22;
                     font-size: 15px;
@@ -220,6 +240,8 @@ export component HandChips inherits HorizontalLayout {
     in property <[int]> cards;
     spacing: 3px;
     for c in cards: Rectangle {
+        accessible-role: image;
+        accessible-label: Suits.name(c);
         width: 28px;
         height: 30px;
         border-radius: 5px;
@@ -230,6 +252,7 @@ export component HandChips inherits HorizontalLayout {
             alignment: center;
             spacing: 1px;
             Text {
+                accessible-role: none;
                 text: Suits.ranks[floor(c / 4)];
                 color: Theme.ink(mod(c, 4));
                 font-size: 13px;

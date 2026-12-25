@@ -427,10 +427,11 @@ fn distributions_average_to_the_equity() {
     for players in [vec![hero.clone(), range("60-100")], vec![range("[;AA]0-100"), range("60-100{2p+,fd}"), Player::Random]] {
         let r = e.equity(&players, &flop, None, &[], 1_000_000, 0, 1).unwrap();
         let d = e.equity_distribution(&players, &flop, None, &[], 600, 2000, 1, &mut |_, _| {}).unwrap();
-        for p in 0..players.len() {
-            assert!((d[p].mean() - r.equity[p]).abs() < 0.025, "P{p}: {} {}", d[p].mean(), r.equity[p]);
-            assert!(d[p].equities.windows(2).all(|w| w[0] >= w[1]));
-            assert!(d[p].at(0.0) >= d[p].at(0.5) && d[p].at(0.5) >= d[p].at(1.0));
+        assert_eq!(d.len(), players.len());
+        for (d, eq) in d.iter().zip(&r.equity) {
+            assert!((d.mean() - eq).abs() < 0.025, "{} {eq}", d.mean());
+            assert!(d.equities.windows(2).all(|w| w[0] >= w[1]));
+            assert!(d.at(0.0) >= d.at(0.5) && d.at(0.5) >= d.at(1.0));
         }
     }
     // on the river a hand either wins, ties or loses to one known hand
