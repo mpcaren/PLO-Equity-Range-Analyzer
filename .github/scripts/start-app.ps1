@@ -27,6 +27,7 @@ public static class Win {
 
 $Exe = (Resolve-Path $Exe).Path
 $name = [IO.Path]::GetFileNameWithoutExtension($Exe)
+$shots = Split-Path $Exe
 $data = Join-Path $env:APPDATA 'PLO5 Equity Lab'
 
 # visible windows of the app; it may have started a second copy of itself
@@ -68,7 +69,7 @@ function Test-Start([string]$label, [bool]$gpuFails = $false) {
     [void][Win]::GetWindowRect($w.Handle, [ref]$r)
     $bmp = [Drawing.Bitmap]::new($r.R - $r.L, $r.B - $r.T)
     [Drawing.Graphics]::FromImage($bmp).CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
-    $bmp.Save((Join-Path (Split-Path $Exe) "screenshot-$label.png"))
+    $bmp.Save((Join-Path $shots "screenshot-$label.png"))
     $colours = [Collections.Generic.HashSet[int]]::new()
     for ($y = 40; $y -lt $bmp.Height - 10; $y += 7) {
         for ($x = 10; $x -lt $bmp.Width - 10; $x += 7) { [void]$colours.Add($bmp.GetPixel($x, $y).ToArgb()) }
@@ -89,5 +90,12 @@ $env:SLINT_BACKEND = 'winit-software'
 Test-Start 'software'
 Remove-Item Env:SLINT_BACKEND
 
+# OpenGL comes from opengl32.dll or else libEGL.dll: name a missing file for
+# the first, and put a broken file next to a copy of the app for the second
+$dir = Join-Path $env:RUNNER_TEMP 'no-opengl'
+[void](New-Item -ItemType Directory -Force $dir)
+$Exe = (Copy-Item $Exe $dir -PassThru).FullName
+Set-Content (Join-Path $dir 'libEGL.dll') 'not a library'
+Set-Content (Join-Path $dir 'atioglxx.dll') 'not a library'
 $env:GLUTIN_WGL_OPENGL_DLL = 'no-such-library.dll'
 Test-Start 'no-opengl' $true
