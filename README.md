@@ -1,328 +1,88 @@
-# plo5calc — 5-card PLO (PLO5) equity calculator
+# PLO5 Equity Lab
 
-Fast, zero-dependency C11. Monte Carlo simulation with exact enumeration
-when the remaining board is small, for 2–6 players, with correct Omaha
-rules (exactly 2 hole cards + exactly 3 board cards, best of the
-C(5,2) × C(5,3) = 100 combinations). Includes hand-strength percentile
-rankings — preflop and conditional on any flop/turn/river — a native
-Windows GUI, an equity quiz trainer, an R package, and a **double-board
-split-pot mode** ("bomb pot"): two boards, each pays half the pot, best
-hand on both boards scoops.
+An equity calculator and trainer for 5-card Pot Limit Omaha (PLO5): a
+native program for Windows and Linux, written in Rust.
 
-## Quick start on a new machine
+- **Equity** for 2-6 players, each with a hand, a range or random cards, on
+  one board or two ("bomb pot"). Exact when few cards are left to come,
+  otherwise simulated; a million deals usually take a fraction of a second.
+- **Ranges** by strength ("the top 30%") on the current board, narrowed by
+  how the hands were played before the flop and on each street, and by type:
+  `AA:ds, rundown` or, on the board, `set, nfd:wrap`. Save the ones you use.
+- **Analysis**: what every next card does to your equity, how equity is
+  spread over a range, and what hands everyone ends up with.
+- **Trainers**: guess your equity, or decide whether to stack off.
 
-```
-git clone https://github.com/mpcaren/PLO-Equity-Range-Analyzer.git
-cd PLO-Equity-Range-Analyzer
-build.bat        (MSVC — or: make)
-plo5setup        one time only: detects your CPU, benchmarks it,
-                 builds the preflop rank table (~1 min) and writes
-                 plo5config.ini with presets calibrated to this machine
-plo5web          browser UI at http://127.0.0.1:8722
-plo5web --lan    also serve other devices (password-protected)
-```
+## Get it
 
-Everything auto-detects cores at runtime and the binaries are built for
-generic x64, so the same build runs on any 64-bit Windows machine —
-`plo5setup` is optional but tailors the precision presets (and can hold
-your server port/password defaults) so you never have to tell the tools
-about your hardware again. Settings live in `plo5config.ini` next to the
-executables; command-line flags always override it.
+**Windows:** the newest build is attached to each run on the
+[Actions page](https://github.com/mpcaren/PLO-Equity-Range-Analyzer/actions)
+(open a run with a green tick, then *Artifacts*; you need to be signed in
+to GitHub). It is a single `.exe`: put it anywhere and double-click it. It
+is not signed, so Windows may ask before it runs it the first time.
 
-## Desktop app (desktop/) and the Rust engine (engine/)
+To build it yourself, install [Rust](https://rustup.rs) and run
+`build-native.bat`, which makes `dist\PLO5 Equity Lab.exe`.
 
-**PLO5 Equity Lab** is a cross-platform desktop app built with Tauri and
-Rust, with everything the web UI has: equity calculator, ranges with
-street filters, double board, hand finder, hand-type breakdown and both
-trainers. It has a polished, animated interface, and the rank table can be
-built in-app with a progress bar.
-
-It runs on **`engine/`, a Rust port of the C engine** that gives
-bit-identical results (same seeds, same numbers, interchangeable
-`plo5rank.bin`), verified by differential tests that compile the C engine
-alongside it. Quick start (needs Rust, Node.js and Tauri's
-[prerequisites](https://tauri.app/start/prerequisites/)):
-
-```
-cd desktop
-npm install
-npm run dev          (npm run dist builds an installer)
-```
-
-See [desktop/README.md](desktop/README.md) for packaging and usage tips,
-and [engine/README.md](engine/README.md) for the engine crate and its
-tests.
-
-### Native version (native/)
-
-The same app rebuilt entirely in Rust, with a [Slint](https://slint.dev)
-interface instead of a web view: no HTML, JavaScript or browser engine,
-and the animations (cards flying between deck and slots, gliding
-selection ring, springy controls, counting numbers) are implemented
-natively. One self-contained executable; needs only Rust to build. On
-Windows, `build-native.bat` makes `dist\PLO5 Equity Lab.exe` (icon,
-high-DPI manifest, no console); elsewhere:
+**Linux:** with Rust installed,
 
 ```
 cargo run --release -p plo5-native
 ```
 
-See [native/README.md](native/README.md) (including a note on Slint's
-licence).
+That should work on macOS too, but nobody has tried it yet.
 
-## Double board (split pot)
+On the first start, open **Settings → Build now**. It ranks every starting
+hand, once, in about a minute; percentiles and ranges before the flop need
+it. [native/README.md](native/README.md) has the rest: ranges, analysis,
+files, graphics problems.
 
-Available everywhere as a mode/toggle:
+## How hands are ranked
 
-- **GUI**: the Single board / Double board toggle at the top of the panel
-  adds a second board row (Bd A / Bd B). Equity = expected pot fraction;
-  win% = clean scoops. Percentiles and ranges use the combined two-board
-  distribution (hands ranked by the sum of their percentiles on each
-  board) once both boards have at least a flop.
-- **Quiz**: "Double board · split" toggle deals two flops per question.
-- **CLI**: `--double` (preflop) or `--board2 "9c 8c 4h"` (implies double);
-  batch tokens `double` and `board2:...`.
-- **Library**: `plo5_equity_2b`, `plo5_board_ranks_build2`,
-  `plo5_hand_percentile_2b`, `plo5_percentile_hand_2b`.
-- **R**: `plo5_equity(hands, board=..., board2=...)` or
-  `double_board=TRUE`; `plo5_rank_board(board, board2)` etc.
+Percentile 0 is the weakest holding, 100 the strongest.
 
-Exact enumeration covers double boards too (e.g. turn/turn enumerates all
-ordered river pairs); scoring is verified by unit tests (nuts on both
-boards = 100%, nuts on exactly one board = exactly 50%).
+- **Before the flop:** all 2,598,960 starting hands by their equity against
+  a random hand.
+- **On a board:** every holding that board allows. On the river by the made
+  hand; on the turn and the flop by the average result over all the cards
+  to come (1,176 turns and rivers on a flop).
 
-## Layout
+A range is a band of that ranking: "70-100" with a flop out means the best
+30% of hands *on that flop*, which are not the best 30% before it. The
+filters narrow it to hands that would have got there.
+
+## What is in here
 
 ```
-src/     plo5.h plo5.c   engine library
-         spr.h spr.c     stack-off / SPR analysis on top of the engine
-         main.c          CLI (plo5calc)
-         sprcli.c        SPR table CLI (plo5spr)
-         setup.c         one-time machine setup/calibration (plo5setup)
-         cfg.h cfg.c     plo5config.ini reader
-         gui.c quiz.c    Win32 GUI + equity quiz
-         api.h api.c     the JSON API, transport-independent (any OS)
-         web.c           local web server for the API (plo5web, Windows)
-web/     React web UI (no build step; served by plo5web)
-engine/                  Rust port of the engine + JSON API (crate `plo5`)
-desktop/                 desktop app (Tauri + React) on the Rust engine
-native/                  the same app, native Rust + Slint (no web view)
-tests/   tests.c         unit tests
-rplo5/                   R package (src/ holds a copy of the engine)
+native/   the app (Rust + Slint)
+engine/   the engine it runs on (Rust): evaluator, equity, rankings,
+          ranges and hand types, stack-off analysis, JSON API
 ```
 
-## Build
+`cargo test -p plo5-native` and `cargo test -p plo5 --release` run their
+tests; every push runs them on Linux and Windows, builds the Windows
+program and starts it.
 
-- **Windows / MSVC:** `./build.bat` — builds `plo5calc.exe` (CLI),
-  `plo5tests.exe` (tests), `plo5spr.exe` (SPR tool), `plo5setup.exe`
-  (one-time machine setup), `plo5gui.exe` (GUI), `plo5quiz.exe` (quiz)
-  and `plo5web.exe` (web UI server).
-  Note the `/utf-8` flag is required (Unicode literals in the GUIs).
-- **gcc / clang (incl. Rtools):** `make`, `make gui`, `make web`,
-  `make test`, `make bench`. Binaries target generic x64 by default;
-  `make NATIVE=1` tunes for (and restricts to) the build machine.
+### Frozen
 
-Both GUIs embed `assets/plo5.manifest`, which declares proper per-monitor
-DPI awareness. Without it, Windows can silently compatibility-shim the
-window (bitmap-scale it), which throws off layout on displays running
-above 100% scaling — the manifest is what actually fixes that, not the
-runtime `SetProcessDpiAwarenessContext` call (kept only as a fallback).
-
-First run: `plo5setup` builds the preflop rank table once (~1 min on 4 cores;
-writes `plo5rank.bin` next to the exe — generated, not checked in) and
-calibrates `plo5config.ini`. Equivalent manual route:
-`plo5calc --gen-ranks --threads 0`.
-
-## Percentile rankings
-
-Every possible holding is ranked by strength; percentile 0 = weakest,
-100 = strongest. Two kinds of distribution:
-
-- **Preflop:** all 2,598,960 starting hands ranked by heads-up equity vs a
-  random hand (134,459 suit-isomorphic classes, Monte Carlo). Built once
-  with `plo5calc --gen-ranks` (~1 min on 4 cores) into `plo5rank.bin` (~24 MB),
-  loaded automatically afterwards.
-- **Board-conditional:** given a flop/turn/river, all remaining holdings
-  are ranked on that board — river by exact made-hand strength, turn by
-  average showdown percentile over all rivers (exact), flop by average
-  showdown percentile over sampled runouts (`--runouts`, default 100).
-  Built on demand in ~0.1–0.3 s (multithreaded, cached per board).
-
-A **range player** is a percentile band of whichever distribution matches
-the board in play: `"10-40"` preflop means the 10th–40th percentile
-starting hands; the same band with a flop set means the 10th–40th
-percentile of holdings *on that flop*.
-
-### Street-narrowing (chained) ranges
-
-A range can also *continue* across streets: "only x% of the hands from
-the previous street." `"0-50>0-60>40-100"` means keep the flop's best
-50%, of those survivors keep the best 60% re-ranked on the turn, then
-take the 40th–100th percentile of *those* survivors on the current board.
-Up to two continuations (flop, then turn) ahead of the final band; single-
-board mode only. Each stage genuinely re-ranks the surviving subset by the
-new street's strength — hands that fail a stage are excluded outright, not
-just deprioritized. In the GUI, every Range player shows small "flop" and
-"turn" band fields under the main slider (left at 0–100 = no filter at
-that street).
-
-## CLI
+Older versions of the same thing. They still work and are still built and
+tested, but they get bug fixes only: new features go into the app above.
 
 ```
-plo5calc "AhKhQd Jc Tc" "9s 8s 7d 6h 5c" --board "2h 3h 4d" --trials 1000000
-plo5calc "AhAdKcKd7c" "70-100" --board "Kh 7d 2s"      # hand vs range-on-flop
-plo5calc "AhAdKhKd7s" random                            # vs random
-plo5calc "0-50>0-60>40-100" "0-100" --board "Kh7d2s9c"  # chained (street-narrowing) range
-plo5calc --percentile 30                                # 30th pct preflop hand
-plo5calc --percentile 95 --board "Kh 7d 2s"             # 95th pct hand on flop
-plo5calc --rank-of AhAd2c2d9c --board "Kh 7d 2s"        # hand -> pct on flop
-plo5calc --batch matchups.txt --trials 200000           # CSV output
-plo5calc "AhAdKcKd7c" "9s8s6d6h5c" --board "Kh7d2s" --hand-types  # made-hand breakdown
-plo5calc --bench
+src/      the original C engine, the command line tools (plo5calc,
+          plo5spr, plo5setup), the Win32 programs and the web server
+web/      the web page that server shows
+desktop/  the app as a web page in a desktop window (Tauri + React)
+rplo5/    the C engine as an R package
+tests/    tests of the C engine
 ```
 
-Options: `--dead`, `--seed`, `--threads N` (0 = all cores), `--exact`,
-`--mc`, `--max-enum`, `--runouts`, `--ranks FILE`, `--rank-trials`,
-`--hand-types` (prints each player's made-hand category percentages,
-board B too in `--double` mode).
-Monte Carlo output includes a 95% confidence half-width; exact enumeration
-kicks in automatically up to 1M runouts (covers heads-up preflop).
+The C engine is also the reference for the Rust one: the tests compile it
+and require the same numbers, to the last bit. See
+[src/README.md](src/README.md), [desktop/README.md](desktop/README.md) and
+[rplo5/README.md](rplo5/README.md).
 
-## GUI (plo5gui.exe)
+## Licence
 
-Native Win32, one small exe. Per player, pick a mode:
-
-- **Hand** — 5 card slots; click the deck (auto-advances), or type `a` `h`
-  for A♥; right-click removes; shows the hand's percentile on the current
-  street
-- **Range** — dual-handle percentile slider plus numeric fields; the band
-  is interpreted on the current board (preflop table when no board).
-  Small "flop"/"turn" fields below it narrow the range street by street
-  (see "Street-narrowing ranges" above); leave them at 0–100 to skip
-- **Rnd** — random hand each trial
-
-Plus: **Calculate** button (Enter) with an **Auto** toggle for live
-recalculation; results dim when out of date. **Rank board** builds the
-board-conditional ranking for the current board. **Pct hand** box: type a
-percentile, see the hand at that percentile on the current street, and
-**Deal** it to the selected player. Precision presets Fast/Balanced/Precise;
-dead-card slots; Copy puts a text summary on the clipboard.
-
-**Types** opens a separate **Hand Type Distribution** window (Equilab's
-"hand type" breakdown): for every player, a stacked bar plus percentages
-showing how often their hand/range ends up as each made-hand category
-(high card through straight flush) given the current board. Random and
-range players are included, not just fixed hands. In double-board mode
-each player gets two bars, one per board. The window updates automatically
-whenever you recalculate.
-
-## Web UI (plo5web.exe)
-
-A modern React interface — run `plo5web.exe` and it opens
-`http://127.0.0.1:8722` in your browser (localhost only; `--no-browser`
-and a port argument are accepted). Run with `--lan` (or
-`--password <pw>`) to also serve other devices on your network: this
-machine connects freely, everyone else gets a browser password prompt
-(HTTP Basic; any username). Without `--password` a random password is
-generated and printed at startup. Everything the desktop GUI does, in a
-dark professional layout: single/double board, 2–6 players with
-Hand/Range/Random modes, dual-handle range sliders with street-narrowing
-chain filters, live percentile chips, random flop/turn/river, dead cards,
-percentile→hand and equity→hand tools, a hand-type distribution modal
-with stacked bars, Auto recalculation, copy-to-clipboard, and full
-keyboard card entry (type `A` `H` for A♥, Enter to calculate).
-
-No Node or build step: `web/` contains a plain React 18 app (vendored
-UMD bundles + [htm](https://github.com/developit/htm) instead of JSX)
-served by a small Winsock HTTP server in `src/web.c`, which also exposes
-the engine as a JSON API (`/api/equity`, `/api/lookup`, `/api/rankof`,
-`/api/findeq`, `/api/random`, `/api/status`) — usable from any language,
-not just the bundled UI. Socket I/O is threaded; engine calls are
-serialized internally.
-
-## Stack-off thresholds (plo5spr.exe)
-
-SPR analysis on top of the equity engine (`src/spr.c`, callable as a
-library via `src/spr.h`). For a pot P and a grid of SPRs it tabulates:
-stack = SPR·P, final pot = P + nway·stack, MDF = 1/(1+SPR), the villain
-starting range trimmed to its top-MDF fraction (board-conditional
-percentiles), hero's equity vs the trimmed range(s), the raw
-no-fold-equity threshold SPR/(1+nway·SPR) (the classic SPR/(1+2·SPR)
-heads-up), and — when hero is below it — the breakeven fold frequency
-`(eq_needed − hero_eq)/(1 − hero_eq)`.
-
-    plo5spr AhKhQsJd9d --board Ks7h2d --opp 5 --pot 12 --spr 3:10:1
-
-`--range LO-HI` sets the starting band before trimming; `--rangefile F`
-reads either a band or one 5-card combo per line (scored on the board,
-MDF-trimmed per SPR). The web UI's quiz has a matching *Stack-off* mode
-(`/api/sprquiz`): shove-or-fold questions where hands are dealt an
-adjustable number of equity points from the stack-off threshold. Multiway is deliberately rudimentary: every
-villain gets the same flat MDF band, and when that many disjoint hands
-cannot be dealt from a tight band the floor is relaxed and the row
-marked `*`. Range construction is separated from evaluation
-(`plo5_mdf_trim_band`/`plo5_mdf_trim_scores` feed `plo5_spr_row_eval`),
-so a smarter continuing-range model can be swapped in later. From R:
-`plo5_spr_table()` in the rplo5 package returns the same grid as a
-data.frame.
-
-## Equity quiz (plo5quiz.exe)
-
-Training tool: each question deals you a random 5-card hand, a random flop
-and a random number of opponents (1–5, full random ranges). Type your
-equity estimate and press Enter; you get the true equity (500k trials),
-your error with a grade, win/tie split, and your hand's percentile on
-that flop — plus a running average error for the session. The answer is
-computed in the background while you think, so the reveal is instant.
-
-## Library (plo5.h + plo5.c)
-
-Key entry points (see header for details):
-
-```c
-plo5_equity2(players, np, board, nb, dead, nd, trials, max_enum, seed, threads, &result);
-plo5_ranks_generate / plo5_ranks_load / plo5_ranks_loaded            /* preflop */
-plo5_board_ranks_build / plo5_board_ranks_state                      /* postflop */
-plo5_hand_percentile_on(cards, board, nb)   /* hand -> pct (board-aware) */
-plo5_percentile_hand_on(pct, board, nb, out)/* pct -> hand (board-aware) */
-plo5_chain_rank_build / plo5_chain_state / plo5_chain_hand_percentile /* chained ranges */
-```
-
-`plo5_player` is fixed cards, random, or a `{lo, hi}` percentile band. A
-range player can also set `chain_n` (0–2) with `chain_lo/chain_hi[2]` to
-narrow progressively across streets — see `plo5_player` in plo5.h for the
-exact semantics of each ancestor slot (0 = flop, 1 = turn).
-Card id = `rank*4 + suit` (rank 0=`2`…12=`A`; suit 0=c 1=d 2=h 3=s).
-
-`plo5_result` also carries `hand_type[player][PLO5_NCAT]` — the fraction
-of the time that player's best hand at showdown falls in each of the 9
-made-hand categories (`plo5_category_name(cat)` for display names), plus
-`hand_type_b` for board B in double-board mode. Computed for every player
-type (fixed, random, range) as a side effect of the same simulation that
-produces equity, so it costs nothing extra to read.
-
-Notes: range/random players are Monte Carlo only. With multiple range
-players, hands are dealt sequentially with rejection (the standard
-approach; joint conditioning is approximated). Flop rankings use sampled
-runouts — deterministic per board, tune with `--runouts`.
-
-## R package (rplo5/)
-
-Full wrapper of the engine. Needs Rtools (R's C toolchain) once:
-install from https://cran.r-project.org/bin/windows/Rtools/ then
-
-```r
-install.packages("C:/PLO software/rplo5", repos = NULL, type = "source")
-library(rplo5)
-
-plo5_load_ranks("C:/PLO software/plo5rank.bin")
-plo5_equity(c("AhAdKcKd7c", "70-100"), board = "Kh7d2s")
-plo5_equity(c("AhAdKhKd7s", "random"))          # equity vs random
-plo5_rank_board("Kh7d2s")                        # build flop ranking
-plo5_hand_percentile("AhAd2c2d9c", "Kh7d2s")     # -> 94.8
-plo5_percentile_hand(30)                         # 30th pct preflop hand
-```
-
-`plo5_equity` returns a data.frame (hand, equity, win, tie, ci95) — ready
-for ggplot2. When the engine (`src/plo5.c`/`src/plo5.h`) changes, re-copy
-them into `rplo5/src/` before reinstalling.
+MIT. The app's interface uses [Slint](https://slint.dev) under its
+royalty-free licence; see the note in [native/README.md](native/README.md).

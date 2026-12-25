@@ -4,7 +4,10 @@ A port of the C engine in `../src` (`plo5.c`, `spr.c`, `api.c`): the
 5-card evaluator, Monte Carlo and exact equity (single and double board,
 fixed / random / range players, street-narrowing chained ranges), the
 preflop rank table, board-conditional rankings, stack-off (SPR) analysis,
-and the JSON API the web and desktop UIs speak.
+and the JSON API the web and desktop UIs speak. On top of that, and only
+here: ranges filtered by their preflop strength and by hand type
+(`handtypes`), equity after every next card and equity distributions
+(`analysis`).
 
 It keeps the C engine's algorithms, random streams and floating-point
 accumulation order, so **results are bit-identical**: the same seed gives
@@ -15,14 +18,14 @@ for byte). On top of the C version it adds cooperative cancellation
 of globals.
 
 ```rust
-use plo5::{Engine, Player};
+use plo5::{Engine, Player, RangeSpec};
 use plo5::cards::parse_cards;
 
 let mut e = Engine::new(0); // 0 = all cores
 let hand = |s| parse_cards(s, 5).unwrap().try_into().unwrap();
 let board = parse_cards("Kh7d2s", 5).unwrap();
 let r = e.equity(
-    &[Player::Fixed(hand("AhAdKcKd7c")), Player::Range { lo: 70.0, hi: 100.0, chain: vec![] }],
+    &[Player::Fixed(hand("AhAdKcKd7c")), Player::Range(RangeSpec::band(70.0, 100.0))],
     &board, None, &[], 1_000_000, 1_000_000, 42,
 ).unwrap();
 println!("{:.2}%", r.equity[0] * 100.0);
@@ -33,7 +36,7 @@ println!("{:.2}%", r.equity[0] * 100.0);
 ```bash
 cargo test -p plo5 --release                                   # engine + API tests
 cargo test -p plo5 --release --features c-reference            # + compare against the C engine
-cargo test -p plo5 --release --features c-reference -- --ignored   # + full rank-table generation (minutes)
+cargo test -p plo5 --release --features c-reference -- --include-ignored   # + rank-table generation
 cargo run  -p plo5 --release --example bench [threads]         # timings
 ```
 

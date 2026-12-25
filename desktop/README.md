@@ -1,5 +1,8 @@
 # PLO5 Equity Lab — desktop app
 
+> **Frozen.** This app still works, but new features go into the
+> [native app](../native/README.md) only. Here, only bugs get fixed.
+
 A [Tauri](https://tauri.app) desktop app over the Rust PLO5 engine
 (`../engine`): equity calculator, range analyzer, hand finder, and the
 equity and stack-off trainers, in one window with smooth, physical-feeling

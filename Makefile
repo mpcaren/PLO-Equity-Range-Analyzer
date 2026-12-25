@@ -56,10 +56,17 @@ plo5web$(EXE): src/web.c src/api.c src/api.h src/plo5.c src/plo5.h src/spr.c src
 test: plo5tests$(EXE)
 	./plo5tests$(EXE)
 
+# the R package carries copies of the engine's sources
+RCOPY = plo5.c plo5.h spr.c spr.h
+sync-r:
+	for f in $(RCOPY); do cp src/$$f rplo5/src/$$f; done
+check-r:
+	@for f in $(RCOPY); do cmp src/$$f rplo5/src/$$f || { echo "rplo5/src/$$f is out of date: run 'make sync-r'"; exit 1; }; done
+
 bench: plo5calc$(EXE)
 	./plo5calc$(EXE) --bench
 
 clean:
 	rm -f plo5calc$(EXE) plo5tests$(EXE) plo5gui$(EXE) plo5quiz$(EXE) plo5spr$(EXE) plo5setup$(EXE) plo5web$(EXE) *.o *.obj
 
-.PHONY: all gui test bench clean
+.PHONY: all gui web test bench sync-r check-r clean

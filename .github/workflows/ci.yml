@@ -1,0 +1,146 @@
+# Every push: the engine against the C engine, the native app's tests, and
+# the Windows program built, started and kept as a download.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  engine:
+    name: Engine (Linux)
+    # a pull request from this repository has already run as a push
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: engine-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: The R package has the current C engine
+        run: make check-r
+      - name: Preflop rank table (kept until the C engine changes)
+        id: ranks
+        uses: actions/cache@v5
+        with:
+          path: plo5rank.bin
+          key: ranks-${{ hashFiles('src/plo5.c', 'src/plo5.h') }}
+      - if: steps.ranks.outputs.cache-hit != 'true'
+        run: make plo5calc && ./plo5calc --gen-ranks --threads 0
+      - name: C engine tests
+        run: make test
+      - name: Rust engine tests, against the C engine
+        run: cargo test --locked -p plo5 --release --features c-reference -- --include-ignored
+      - name: Lints
+        run: |
+          rustup component add clippy
+          cargo clippy --locked -p plo5 --all-targets --release -- -D warnings
+
+  app:
+    name: App (Linux)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: app-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: sudo apt-get update && sudo apt-get install -y libfontconfig-dev
+      # debug: the interface tests need the element names
+      - name: App tests
+        run: cargo test --locked -p plo5-native
+      - name: Lints
+        run: |
+          rustup component add clippy
+          cargo clippy --locked -p plo5-native --all-targets -- -D warnings
+
+  windows-app:
+    name: App (Windows)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-app-${{ hashFiles('Cargo.lock') }}
+      - name: Build
+        shell: cmd
+        run: build-native.bat
+      # the runner has no graphics card, so this also shows that the app
+      # opens without one
+      - name: Start it
+        shell: pwsh
+        run: .github/scripts/start-app.ps1 "dist\PLO5 Equity Lab.exe"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: PLO5 Equity Lab (Windows)
+          path: |
+            dist/PLO5 Equity Lab.exe
+            dist/screenshot*.png
+          if-no-files-found: error
+
+  windows-tests:
+    name: Tests (Windows)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-tests-${{ hashFiles('Cargo.lock') }}
+      - name: Rust engine tests, against the C engine
+        run: cargo test --locked -p plo5 --release --features c-reference -- --include-ignored
+      - name: App tests
+        run: cargo test --locked -p plo5-native
+
+  frozen:
+    name: Frozen front ends still build (Windows)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: frozen-${{ hashFiles('Cargo.lock') }}
+      - name: C programs
+        shell: cmd
+        run: build.bat && plo5tests.exe
+      - name: Tauri app
+        shell: bash
+        run: |
+          mkdir -p desktop/dist
+          cargo check --locked -p plo5-equity-lab
+          cd desktop && node --test test/*.test.mjs
