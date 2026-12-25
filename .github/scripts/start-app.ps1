@@ -77,6 +77,8 @@ function Test-Start([string]$label, [bool]$gpuFails = $false) {
     $gpu = Join-Path $data 'renderer.txt'
     $state = if (Test-Path $gpu) { (Get-Content $gpu) -join ' ' } else { 'no GPU failure recorded' }
     $state += if ($w.Id -eq $first.Id) { ', first process' } else { ', restarted itself' }
+    $libs = (Get-Process -Id $w.Id).Modules | Where-Object ModuleName -match '^(opengl|libEGL|libGLES|atio|d3d|dxgi|vulkan|.*gallium|osmesa|openglon12)' | ForEach-Object FileName
+    $state += ", graphics libraries: $(if ($libs) { $libs -join ' ' } else { 'none' })"
     Write-Host "::notice title=Windows start ($label)::window $($bmp.Width)x$($bmp.Height), $($colours.Count) colours sampled, $state"
     if ($colours.Count -lt 50) { throw "${label}: the window is blank" }
     if ($gpuFails -and $w.Id -eq $first.Id) { throw "${label}: OpenGL did not fail, so this shows nothing" }
