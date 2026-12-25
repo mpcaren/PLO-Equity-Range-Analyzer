@@ -151,7 +151,9 @@ impl App {
         let (nb, dbl) = (self.calc.boards().single, self.calc.dbl);
         let msg = match tab {
             _ if !a.error.is_empty() => a.error.clone(),
-            0 if !d.get_has_result() => "Run a calculation first.".into(),
+            0 if d.get_has_result() => String::new(),
+            0 if self.run.calculating => "Calculating…".into(),
+            0 => "Run a calculation first.".into(),
             1 if dbl => "The next-card map works on a single board.".into(),
             1 if nb == 5 => "The board is complete: there is no next card.".into(),
             1 if nb < 3 => "Deal a flop or a turn to see what the next card does.".into(),

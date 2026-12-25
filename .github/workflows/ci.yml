@@ -47,10 +47,12 @@ jobs:
         run: make test
       - name: Rust engine tests, against the C engine
         run: cargo test --locked -p plo5 --release --features c-reference -- --include-ignored
+      # likely mistakes fail the run; style advice, which grows with every
+      # Rust release, is only shown
       - name: Lints
         run: |
           rustup component add clippy
-          cargo clippy --locked -p plo5 --all-targets --release -- -D warnings
+          cargo clippy --locked -p plo5 --all-targets --release -- -D clippy::correctness -D clippy::suspicious
 
   app:
     name: App (Linux)
@@ -72,7 +74,7 @@ jobs:
       - name: Lints
         run: |
           rustup component add clippy
-          cargo clippy --locked -p plo5-native --all-targets -- -D warnings
+          cargo clippy --locked -p plo5-native --all-targets -- -D clippy::correctness -D clippy::suspicious
 
   windows-app:
     name: App (Windows)

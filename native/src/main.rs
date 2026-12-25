@@ -608,6 +608,11 @@ impl App {
             };
             d.set_rank_eta(eta.into());
         }
+
+        // an open analysis window follows the results
+        if d.get_an_open() {
+            self.sync_analysis();
+        }
     }
 
     fn update_ring(&self, moved: bool) {
