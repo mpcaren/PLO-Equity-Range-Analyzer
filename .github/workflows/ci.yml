@@ -92,8 +92,7 @@ jobs:
       - name: Build
         shell: cmd
         run: build-native.bat
-      # the runner has no graphics card, so this also shows that the app
-      # opens without one
+      # as is, with the software renderer, and with OpenGL out of order
       - name: Start it
         shell: pwsh
         run: .github/scripts/start-app.ps1 "dist\PLO5 Equity Lab.exe"

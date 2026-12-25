@@ -1,6 +1,7 @@
 # Start the app on a real Windows desktop and check that its window opens
-# and stays open: once as a user would, then again with the software
-# renderer forced. Takes a screenshot of each.
+# and stays open: as a user would, with the software renderer forced, and
+# where OpenGL fails, when the app has to switch renderers by itself. Takes
+# a screenshot of each.
 param([Parameter(Mandatory)][string]$Exe)
 $ErrorActionPreference = 'Stop'
 
@@ -46,8 +47,8 @@ function Get-AppWindows {
     $found
 }
 
-function Test-Start([string]$label) {
-    Start-Process $Exe
+function Test-Start([string]$label, [bool]$gpuFails = $false) {
+    $first = Start-Process $Exe -PassThru
     $w = $null
     foreach ($i in 1..60) {
         Start-Sleep -Milliseconds 500
@@ -74,8 +75,11 @@ function Test-Start([string]$label) {
     }
     $gpu = Join-Path $data 'renderer.txt'
     $state = if (Test-Path $gpu) { (Get-Content $gpu) -join ' ' } else { 'no GPU failure recorded' }
+    $state += if ($w.Id -eq $first.Id) { ', first process' } else { ', restarted itself' }
     Write-Host "::notice title=Windows start ($label)::window $($bmp.Width)x$($bmp.Height), $($colours.Count) colours sampled, $state"
     if ($colours.Count -lt 50) { throw "${label}: the window is blank" }
+    if ($gpuFails -and $w.Id -eq $first.Id) { throw "${label}: OpenGL did not fail, so this shows nothing" }
+    if ($gpuFails -and $state -notmatch 'failures=1 ') { throw "${label}: the GPU failure was not recorded" }
     Get-Process -Name $name | Stop-Process -Force
     Start-Sleep 1
 }
@@ -83,3 +87,7 @@ function Test-Start([string]$label) {
 Test-Start 'default'
 $env:SLINT_BACKEND = 'winit-software'
 Test-Start 'software'
+Remove-Item Env:SLINT_BACKEND
+
+$env:GLUTIN_WGL_OPENGL_DLL = 'no-such-library.dll'
+Test-Start 'no-opengl' $true
