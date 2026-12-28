@@ -1,0 +1,287 @@
+// PLO5 Equity Lab — native window: sidebar, views, and the overlay layers
+// (flying cards, the gliding slot ring, dialogs, toasts).
+
+import "fonts/Inter-Regular.ttf";
+import "fonts/Inter-SemiBold.ttf";
+import "fonts/Inter-Bold.ttf";
+
+import { Data, Theme, Motion, Ease, HtSeg, HtRow, Flight, Toast, PlayerData, Preset, DonutSeg, LegendRow, RangeItem, TypeHelp, NextCell, Curve } from "data.slint";
+import { Icon, IconKind } from "icons.slint";
+import { PlayingCard } from "cards.slint";
+import { KeyFocus } from "widgets.slint";
+import { AnalysisModal, RangesModal, TypesModal } from "dialogs.slint";
+import { CalculatorView, FadeIn } from "calculator.slint";
+import { EquityTrainerView, StackOffTrainerView } from "trainer.slint";
+import { SettingsView } from "settings.slint";
+
+export { Data, Theme, Motion, HtSeg, HtRow, Flight, Toast, PlayerData, Preset, DonutSeg, LegendRow, RangeItem, TypeHelp, NextCell, Curve }
+
+component NavItem inherits Rectangle {
+    in property <IconKind> icon;
+    in property <string> label;
+    in property <bool> on;
+    callback clicked();
+    accessible-role: tab;
+    accessible-label: label;
+    accessible-item-selectable: true;
+    accessible-item-selected: on;
+    accessible-action-default => { root.clicked(); }
+    width: 66px;
+    height: 62px;
+    VerticalLayout {
+        alignment: center;
+        spacing: 5px;
+        HorizontalLayout {
+            alignment: center;
+            Icon {
+                kind: root.icon;
+                size: 20px;
+                color: root.on ? Theme.accent : ta.has-hover ? Theme.text2 : Theme.text3;
+                transform-scale: root.on ? 1.08 : 1;
+                animate color { duration: Motion.fast; }
+                animate transform-scale { duration: Motion.med; easing: Ease.spring; }
+            }
+        }
+        Text {
+            text: root.label;
+            color: root.on ? Theme.text : ta.has-hover ? Theme.text2 : Theme.text3;
+            font-size: 11px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            animate color { duration: Motion.fast; }
+        }
+    }
+    KeyFocus { ring-radius: 14px; activated => { root.clicked(); } }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component ViewSlot inherits Rectangle {
+    in property <bool> on;
+    opacity: on ? 1 : 0;
+    visible: self.opacity > 0.01;
+    animate opacity { duration: Motion.fade; }
+    VerticalLayout {
+        padding-left: 26px;
+        padding-right: 14px;
+        padding-top: 18px;
+        padding-bottom: 14px;
+        y: root.on ? 0px : 14px;
+        animate y { duration: Motion.med; easing: Ease.smooth; }
+        @children
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "PLO5 Equity Lab";
+    icon: @image-url("assets/icon.png");
+    preferred-width: 1440px;
+    preferred-height: 920px;
+    min-width: 1100px;
+    min-height: 700px;
+    default-font-family: "Inter";
+    background: Theme.bg;
+
+    public function refocus() { fs.focus(); }
+
+    // ambient light, like the web UI's background
+    Rectangle {
+        x: root.width * 0.35;
+        y: -root.height * 0.45;
+        width: root.width;
+        height: root.height;
+        background: @radial-gradient(circle, #34d39912 0%, #34d39900 60%);
+    }
+    Rectangle {
+        x: -root.width * 0.45;
+        y: root.height * 0.55;
+        width: root.width;
+        height: root.height;
+        background: @radial-gradient(circle, #f4c94c0b 0%, #f4c94c00 60%);
+    }
+
+    fs := FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.modifiers.control && (e.text == "1" || e.text == "2" || e.text == "3" || e.text == "4")) {
+                Data.view = e.text.to-float() - 1;
+                Data.view-changed(Data.view);
+                return accept;
+            }
+            let name = e.text == Key.Return ? "Enter" : e.text == Key.Escape ? "Escape" : e.text == Key.Backspace ? "Backspace" : e.text == Key.Delete ? "Delete" : e.text;
+            if (Data.key(name, e.modifiers.control || e.modifiers.meta, e.modifiers.shift)) { return accept; }
+            return reject;
+        }
+
+        HorizontalLayout {
+            // sidebar
+            Rectangle {
+                width: 84px;
+                background: #080c0a99;
+                Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
+                VerticalLayout {
+                    padding-top: 16px;
+                    padding-bottom: 14px;
+                    spacing: 6px;
+                    alignment: start;
+                    HorizontalLayout {
+                        alignment: center;
+                        padding-bottom: 12px;
+                        Image { accessible-role: none; source: @image-url("assets/logo.svg"); width: 34px; height: 34px; }
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 66px;
+                            height: 4 * 62px + 3 * 6px;
+                            accessible-role: tab-list;
+                            accessible-label: "Views";
+                            // the selection pill glides between items
+                            Rectangle {
+                                y: Data.view * 68px;
+                                height: 62px;
+                                border-radius: 14px;
+                                background: Theme.flat ? #34d3991c : @linear-gradient(180deg, #34d39929 0%, #34d3990f 100%);
+                                border-width: 1px;
+                                border-color: #34d39938;
+                                drop-shadow-blur: 18px;
+                                drop-shadow-offset-y: 6px;
+                                drop-shadow-color: #34d39933;
+                                animate y { duration: Motion.med; easing: Ease.spring; }
+                            }
+                            for item[i] in [
+                                { icon: IconKind.equity, label: "Equity" },
+                                { icon: IconKind.target, label: "Trainer" },
+                                { icon: IconKind.stack, label: "Stack-off" },
+                                { icon: IconKind.settings, label: "Settings" },
+                            ]: NavItem {
+                                y: i * 68px;
+                                icon: item.icon;
+                                label: item.label;
+                                on: Data.view == i;
+                                clicked => { Data.view = i; Data.view-changed(i); }
+                            }
+                        }
+                    }
+                }
+                // engine status at the bottom
+                Rectangle {
+                    y: parent.height - self.height - 16px;
+                    x: (parent.width - self.width) / 2;
+                    width: 66px;
+                    height: 46px;
+                    border-radius: 12px;
+                    background: st-ta.has-hover ? #ffffff0a : transparent;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: Data.rank-busy || !Data.engine-ready ? Theme.warn : Theme.accent;
+                                drop-shadow-blur: 8px;
+                                drop-shadow-color: self.background;
+                            }
+                        }
+                        Text {
+                            text: Data.rank-busy ? "table " + floor(Data.rank-frac * 100) + "%" : Data.engine-ready ? Data.ncpu + " threads" : "starting";
+                            color: Theme.text3;
+                            font-size: 10.5px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                    accessible-role: button;
+                    accessible-label: "Engine status: " + (Data.rank-busy ? "building the rank table" : Data.ncpu + " threads ready");
+                    accessible-action-default => { Data.view = 3; Data.view-changed(3); }
+                    st-ta := TouchArea { mouse-cursor: pointer; clicked => { Data.view = 3; Data.view-changed(3); } }
+                }
+            }
+
+            // views
+            Rectangle {
+                horizontal-stretch: 1;
+                ViewSlot { on: Data.view == 0; CalculatorView { } }
+                ViewSlot { on: Data.view == 1; EquityTrainerView { } }
+                ViewSlot { on: Data.view == 2; StackOffTrainerView { } }
+                ViewSlot { on: Data.view == 3; SettingsView { } }
+            }
+        }
+    }
+
+    // the selection ring glides from slot to slot (clipped to the scroll area)
+    if Data.view == 0 && Data.ring-on: Rectangle {
+        x: Data.clip-x;
+        y: Data.clip-y;
+        width: Data.clip-w;
+        height: Data.clip-h;
+        clip: true;
+        Rectangle {
+            x: Data.ring-x - Data.clip-x - 5px;
+            y: Data.ring-y - Data.clip-y - 5px;
+            width: Data.ring-w + 10px;
+            height: Data.ring-h + 10px;
+            border-radius: 11px;
+            border-width: 2px;
+            border-color: Theme.accent;
+            animate x, y, width, height { duration: Data.ring-anim ? Motion.med : 0ms; easing: Ease.spring; }
+            // soft halo
+            Rectangle {
+                x: -4px;
+                y: -4px;
+                width: parent.width + 8px;
+                height: parent.height + 8px;
+                border-radius: 15px;
+                border-width: 4px;
+                border-color: #34d39924;
+            }
+        }
+    }
+
+    // cards in flight between the deck and their slots
+    for f in Data.flights: PlayingCard {
+        card: f.card;
+        x: f.x;
+        y: f.y;
+        width: f.w;
+        height: f.h;
+        compact: f.w < 41px;
+        drop-shadow-blur: 22px;
+        drop-shadow-offset-y: 10px;
+    }
+
+    if Data.an-open: AnalysisModal { width: root.width; height: root.height; }
+    if Data.ranges-open: RangesModal { width: root.width; height: root.height; }
+    if Data.types-open: TypesModal { width: root.width; height: root.height; }
+
+    // toasts, bottom right
+    VerticalLayout {
+        x: root.width - 380px;
+        y: 0;
+        width: 358px;
+        height: root.height - 22px;
+        spacing: 8px;
+        alignment: end;
+        for t in Data.toasts: HorizontalLayout {
+            alignment: end;
+            FadeIn {
+                rise: 14px;
+                Rectangle {
+                    border-radius: 12px;
+                    background: #1e2b25;
+                    border-width: 1px;
+                    border-color: t.kind == 1 ? #34d39959 : t.kind == 2 ? #f8717166 : Theme.line2;
+                    drop-shadow-blur: 30px;
+                    drop-shadow-color: #000000d0;
+                    HorizontalLayout {
+                        padding: 10px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        Text { accessible-live-region: polite; text: t.text; color: t.kind == 2 ? #fecaca : Theme.text; font-size: 12.5px; font-weight: 600; }
+                    }
+                }
+            }
+        }
+    }
+}

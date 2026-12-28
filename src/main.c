@@ -480,17 +480,33 @@ static int run_bench(void)
     double t0 = now_sec();
     plo5_equity2(pl, 2, NULL, 0, NULL, 0, T, 0, 42, 1, &r);
     double dt1 = now_sec() - t0;
-    printf("1 thread : %8.2fs  %10.0f trials/s  %11.0f evals/s   "
-           "(P1 equity %.3f%%)\n",
-           dt1, (double)T / dt1, (double)T * 200.0 / dt1,
-           r.equity[0] * 100.0);
+    printf("1 thread : %8.3fs  %11.0f trials/s   (P1 equity %.3f%%)\n",
+           dt1, (double)T / dt1, r.equity[0] * 100.0);
 
     int nc = ncpus();
     t0 = now_sec();
     plo5_equity2(pl, 2, NULL, 0, NULL, 0, T, 0, 42, nc, &r);
     double dt2 = now_sec() - t0;
-    printf("%d threads: %8.2fs  %10.0f trials/s  %11.0f evals/s\n",
-           nc, dt2, (double)T / dt2, (double)T * 200.0 / dt2);
+    printf("%d threads: %8.3fs  %11.0f trials/s\n",
+           nc, dt2, (double)T / dt2);
+
+    t0 = now_sec();
+    plo5_equity2(pl, 2, NULL, 0, NULL, 0, 0, UINT64_MAX, 42, nc, &r);
+    double dt3 = now_sec() - t0;
+    printf("exact    : %8.3fs  %11.0f boards/s   (%" PRIu64
+           " boards, %d threads, P1 equity %.3f%%)\n",
+           dt3, (double)r.samples / dt3, r.samples, nc, r.equity[0] * 100.0);
+
+    int flop[3];
+    flop[0] = plo5_parse_card("Kh");
+    flop[1] = plo5_parse_card("7d");
+    flop[2] = plo5_parse_card("2s");
+    t0 = now_sec();
+    int rc = plo5_board_ranks_build(flop, 3, 0, nc, NULL, NULL);
+    double dt4 = now_sec() - t0;
+    if (rc == PLO5_OK)
+        printf("ranking  : %8.3fs  all holdings on Kh 7d 2s, 100 runouts, "
+               "%d threads\n", dt4, nc);
     return 0;
 }
 
