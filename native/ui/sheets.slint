@@ -1,0 +1,280 @@
+// The light sheets the numbers sit on: the 52 cards, the runouts by rank,
+// and the hundredths of all hands. Bars grow from the bottom of a square.
+
+import { Theme, Motion, Ease, Data, SheetCell, RunCell, RangeCell, TypeRow, TypeCell } from "data.slint";
+import { Suits, CardName } from "cards.slint";
+import { KeyFocus, Dim } from "widgets.slint";
+
+component Sheet inherits Rectangle {
+    border-radius: 18px;
+    background: Theme.sheet;
+}
+
+// Four suits by thirteen ranks: spades on top, aces left. With `play` it is
+// the deck: a click deals the card, or takes back one in use.
+export component CardSheet inherits Sheet {
+    in property <[SheetCell]> cells;
+    in property <bool> play;
+    in property <bool> live: play;       // on screen: report where the cards are
+    in property <bool> bars: true;       // the squares carry numbers
+    property <length> pad: 10px;
+    property <length> gap: 3px;
+    property <length> cw: (self.width - 2 * pad - 12 * gap) / 13;
+    property <length> ch: (self.height - 2 * pad - 3 * gap) / 4;
+    min-height: 4 * 52px + 29px;
+    accessible-role: region;
+    accessible-label: play ? "Cards to deal" : "Equity by next card";
+
+    function report() {
+        if (root.live) {
+            Data.deck-geometry(self.absolute-position.x + root.pad, self.absolute-position.y + root.pad, root.cw + root.gap, root.ch + root.gap);
+        }
+    }
+    changed absolute-position => { report(); }
+    changed width => { report(); }
+    changed height => { report(); }
+    changed live => { report(); }
+
+    for c[i] in cells: sq := Rectangle {
+        property <bool> gone: root.play ? Data.used[c.card] || Data.hidden[c.card] : c.out;
+        property <bool> bar: root.bars && c.has && !gone;
+        x: root.pad + mod(i, 13) * (root.cw + root.gap);
+        y: root.pad + floor(i / 13) * (root.ch + root.gap);
+        width: root.cw;
+        height: root.ch;
+        accessible-role: button;
+        accessible-enabled: root.play;
+        accessible-label: (root.play ? (gone ? "Take back " : "Deal ") : "") + Suits.name(c.card) + (gone ? (root.play ? "" : ": out") : bar ? ": " + c.num : "");
+        accessible-action-default => { if (root.play) { Data.pick(c.card); } }
+        Rectangle {
+            border-radius: 5px;
+            background: root.play && ta.has-hover ? #d5e2dc : Theme.empty;
+            opacity: sq.gone ? 0.45 : 1;
+            clip: true;
+            if sq.bar: Rectangle {
+                y: parent.height * (1 - c.at - c.h);
+                height: parent.height * c.h;
+                background: c.fill;
+                animate y, height { duration: Motion.slow; easing: Ease.smooth; }
+            }
+            if sq.bar: Rectangle {
+                x: 3px;
+                y: 3px;
+                width: parent.width - 6px;
+                height: 20px;
+                border-radius: 4px;
+                background: #f7fbf8d9;
+            }
+            if sq.bar || root.ch < 62px: CardName {
+                y: 3px;
+                x: 5px;
+                height: 20px;
+                width: self.preferred-width;
+                card: c.card;
+                size: min(15px, 0.34 * root.cw);
+                color: sq.gone ? Theme.faint : Theme.suit-ink(mod(c.card, 4));
+            }
+            if !sq.bar && root.ch >= 62px: CardName {
+                width: parent.width;
+                height: parent.height;
+                card: c.card;
+                size: min(22px, 0.44 * root.cw);
+                color: sq.gone ? Theme.faint : Theme.suit-ink(mod(c.card, 4));
+            }
+            if sq.bar: Text {
+                accessible-role: none;
+                y: parent.height - self.height - 5px;
+                width: parent.width;
+                text: c.num;
+                color: Theme.ink;
+                font-size: min(16px, 0.38 * root.cw);
+                font-weight: 600;
+                horizontal-alignment: center;
+            }
+        }
+        if root.play && ta.has-hover: Rectangle {
+            border-radius: 5px;
+            border-width: 2px;
+            border-color: Theme.ink;
+        }
+        if root.play: KeyFocus { ring-radius: 5px; ring: Theme.ink; activated => { Data.pick(c.card); } }
+        ta := TouchArea {
+            enabled: root.play;
+            mouse-cursor: root.play ? pointer : default;
+            clicked => { Data.pick(c.card); }
+        }
+    }
+}
+
+// both cards to come: ranks across and down, one suit above the diagonal
+export component RunoutSheet inherits Sheet {
+    in property <[RunCell]> cells;
+    property <length> cw: (self.width - 20px - 24px) / 13;
+    property <length> ch: (self.height - 20px - 24px) / 13;
+    min-height: 13 * 20px + 44px;
+    accessible-role: region;
+    accessible-label: "Equity by turn and river";
+    for c[i] in cells: Rectangle {
+        accessible-role: image;
+        accessible-label: c.label + (c.has ? ": " + c.num : ": not possible");
+        x: 10px + mod(i, 13) * (root.cw + 2px);
+        y: 10px + floor(i / 13) * (root.ch + 2px);
+        width: root.cw;
+        height: root.ch;
+        border-radius: 4px;
+        background: Theme.empty;
+        clip: true;
+        if c.has: Rectangle {
+            y: parent.height * (1 - c.h);
+            height: parent.height * c.h;
+            background: c.fill;
+        }
+        Text {
+            accessible-role: none;
+            x: 4px;
+            y: root.ch > 34px ? 2px : (parent.height - self.height) / 2;
+            text: c.label;
+            color: c.has ? Theme.ink : Theme.faint;
+            font-size: min(12px, 0.24 * root.cw);
+        }
+        if c.has: Text {
+            accessible-role: none;
+            x: parent.width - self.width - 4px;
+            y: root.ch > 34px ? parent.height - self.height - 2px : (parent.height - self.height) / 2;
+            text: c.num;
+            color: Theme.ink;
+            font-size: min(14px, 0.3 * root.cw);
+            font-weight: 600;
+        }
+    }
+}
+
+// The hundredths of all hands, the best top left. Click or drag to paint;
+// with the keyboard, the arrow keys move and Space paints.
+export component RangeSheet inherits Sheet {
+    in property <[RangeCell]> cells;
+    in property <color> pc;
+    in property <bool> enabled: true;
+    property <length> cw: (self.width - 20px - 27px) / 10;
+    property <length> ch: (self.height - 20px - 27px) / 10;
+    property <int> at: 0;                // the square of the keyboard
+    property <int> last: -1;             // the last square painted
+    property <bool> put;                 // painting in, not out
+    min-height: 10 * 32px + 47px;
+    accessible-role: region;
+    accessible-label: "Range, by the strength of the hands";
+
+    pure function cell(x: length, y: length) -> int {
+        return clamp(floor((y - 10px) / (ch + 3px)), 0, 9) * 10 + clamp(floor((x - 10px) / (cw + 3px)), 0, 9);
+    }
+    // everything between two squares of one stroke, so fast drags leave no gaps
+    function stroke(to: int) {
+        if (to != root.last) {
+            Data.rg-paint(root.last < 0 ? to : root.last, to, root.put);
+            root.last = to;
+        }
+    }
+    for c[i] in cells: sq := Rectangle {
+        x: 10px + mod(i, 10) * (root.cw + 3px);
+        y: 10px + floor(i / 10) * (root.ch + 3px);
+        width: root.cw;
+        height: root.ch;
+        border-radius: 5px;
+        background: c.on ? Theme.empty : #f1f5f3;
+        border-width: c.on ? 0px : 1px;
+        border-color: #cfdcd6;
+        clip: true;
+        accessible-role: button;
+        accessible-label: "Percent " + c.label + (c.on ? ", painted in, " + c.pct + " in the range" : ", painted out");
+        accessible-checkable: true;
+        accessible-checked: c.on;
+        accessible-action-default => { if (root.enabled) { Data.rg-paint(i, i, !c.on); } }
+        Rectangle {
+            y: parent.height * (1 - (c.on ? c.h : 0));
+            height: parent.height * (c.on ? c.h : 0);
+            background: root.pc;
+            animate y, height { duration: Motion.med; easing: Ease.smooth; }
+        }
+        Text {
+            accessible-role: none;
+            x: 6px;
+            y: 3px;
+            text: c.label;
+            color: c.on ? Theme.ink : Theme.faint;
+            font-size: min(14px, 0.42 * root.ch);
+            font-weight: 600;
+        }
+        if c.on: Text {
+            accessible-role: none;
+            x: parent.width - self.width - 5px;
+            y: parent.height - self.height - 2px;
+            text: c.pct;
+            color: Theme.ink;
+            font-size: min(14px, 0.4 * root.ch);
+        }
+        if fs.has-focus && root.at == i: Rectangle { border-radius: 5px; border-width: 2px; border-color: Theme.ink; }
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == Key.LeftArrow) { root.at = max(0, root.at - 1); return accept; }
+            if (e.text == Key.RightArrow) { root.at = min(99, root.at + 1); return accept; }
+            if (e.text == Key.UpArrow) { root.at = root.at >= 10 ? root.at - 10 : root.at; return accept; }
+            if (e.text == Key.DownArrow) { root.at = root.at < 90 ? root.at + 10 : root.at; return accept; }
+            if (e.text == " " || e.text == Key.Return) { Data.rg-paint(root.at, root.at, !root.cells[root.at].on); return accept; }
+            return reject;
+        }
+    }
+    paint-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: crosshair;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.last = -1;
+                root.put = !root.cells[root.cell(self.mouse-x, self.mouse-y)].on;
+                root.stroke(root.cell(self.mouse-x, self.mouse-y));
+            }
+        }
+        moved => { if (self.pressed) { root.stroke(root.cell(self.mouse-x, self.mouse-y)); } }
+    }
+}
+
+// what everyone makes by the river: one column a player
+export component TypeTable inherits VerticalLayout {
+    in property <[TypeRow]> rows;
+    in property <[string]> heads;
+    in property <string> corner;
+    in property <length> row-h: 33px;
+    in property <bool> narrow: heads.length > 4;
+    spacing: 2px;
+    HorizontalLayout {
+        height: 22px;
+        spacing: root.narrow ? 4px : 10px;
+        padding-right: 0px;
+        Dim { width: root.narrow ? 92px : 170px; text: root.corner; }
+        for h in root.heads: Dim { text: h; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; horizontal-alignment: right; }
+    }
+    for r in root.rows: HorizontalLayout {
+        height: root.row-h - 2px;
+        spacing: root.narrow ? 4px : 10px;
+        Text { width: root.narrow ? 92px : 170px; text: r.name; color: Theme.text; font-size: 14px; vertical-alignment: center; }
+        for c in r.cells: Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+            border-radius: 4px;
+            background: c.fill;
+            Text {
+                x: 0px;
+                width: parent.width - 6px;
+                text: c.text;
+                color: c.dim ? Theme.dim : #ffffff;
+                font-size: 14px;
+                font-weight: c.strong ? 600 : 400;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

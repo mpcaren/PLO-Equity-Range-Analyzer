@@ -3,8 +3,9 @@
 //! desktop/src/lib/calcState.js and keeps its dealing order and ownership
 //! rules; the range filters and saved ranges are this app's own.
 
-use plo5::handtypes::{HandExpr, Scope};
 use serde::{Deserialize, Serialize};
+
+use crate::range::Range;
 
 pub const DEAD_SLOTS: usize = 6;
 pub const MAX_PLAYERS: usize = 6;
@@ -19,149 +20,19 @@ pub enum Mode {
     Random,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Band {
-    pub lo: f64,
-    pub hi: f64,
-}
-
-impl Default for Band {
-    fn default() -> Self {
-        Band::FULL
-    }
-}
-
-impl Band {
-    pub const FULL: Band = Band { lo: 0.0, hi: 100.0 };
-    pub fn active(&self) -> bool {
-        self.lo > 0.0 || self.hi < 100.0
-    }
-
-    fn clamped(self) -> Band {
-        Band { lo: self.lo.clamp(0.0, 100.0), hi: self.hi.clamp(0.0, 100.0) }
-    }
-}
-
-/// Everything about a range player's range; also what a saved range holds.
-/// Fields added later must have defaults: state files outlive app versions.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Range {
-    /// the main band, on the current street
-    pub lo: f64,
-    pub hi: f64,
-    /// bands of the earlier streets: preflop, flop, turn
-    pub pre: Band,
-    pub chain: [Band; 2],
-    /// starting-hand types, and hand types on the board
-    pub start: String,
-    pub made: String,
-}
-
-impl Default for Range {
-    fn default() -> Self {
-        Range { lo: 0.0, hi: 100.0, pre: Band::FULL, chain: [Band::FULL; 2], start: String::new(), made: String::new() }
-    }
-}
-
-/// longest hand-type text accepted
-const EXPR_MAX: usize = 200;
-
-impl Range {
-    fn sane(mut self) -> Range {
-        let main = Band { lo: self.lo, hi: self.hi }.clamped();
-        (self.lo, self.hi) = (main.lo, main.hi);
-        self.pre = self.pre.clamped();
-        self.chain = self.chain.map(Band::clamped);
-        self.start.retain(|c| !c.is_control());
-        self.made.retain(|c| !c.is_control());
-        if self.start.chars().count() > EXPR_MAX {
-            self.start.clear();
-        }
-        if self.made.chars().count() > EXPR_MAX {
-            self.made.clear();
-        }
-        self
-    }
-
-    /// does anything beyond the main band narrow it on this board?
-    pub fn narrowed(&self, b: Boards) -> bool {
-        let e = |s: &str| !s.trim().is_empty();
-        e(&self.start) || b.ranked && (self.pre.active() || e(&self.made)) || (0..2).any(|k| b.street_applies(k) && self.chain[k].active())
-    }
-
-    /// the engine's spec for this range (see engine/src/api.rs), leaving
-    /// out filters that do not apply to the boards yet
-    pub fn spec(&self, b: Boards) -> String {
-        let band = |x: Band| format!("{}-{}", fmt_num(x.lo), fmt_num(x.hi));
-        let mut s = String::new();
-        let pre = b.ranked && self.pre.active();
-        let start = self.start.trim();
-        if pre || !start.is_empty() {
-            s += &format!("[{}{}{start}]", if pre { band(self.pre) } else { String::new() }, if start.is_empty() { "" } else { ";" });
-        }
-        let on = |k: usize| b.street_applies(k) && self.chain[k].active();
-        if on(1) {
-            s += &format!("{}>{}>", band(self.chain[0]), band(self.chain[1]));
-        } else if on(0) {
-            s += &format!("{}>", band(self.chain[0]));
-        }
-        s += &band(Band { lo: self.lo, hi: self.hi });
-        let made = self.made.trim();
-        if b.ranked && !made.is_empty() {
-            s += &format!("{{{made}}}");
-        }
-        s
-    }
-
-    /// short description for legends and the saved-range list
-    pub fn label(&self, b: Boards) -> String {
-        let band = |x: Band| match (x.lo, x.hi) {
-            (lo, 100.0) if lo > 0.0 => format!("top {}%", fmt_num(100.0 - lo)),
-            (0.0, hi) if hi < 100.0 => format!("bottom {}%", fmt_num(hi)),
-            (lo, hi) => format!("{}–{} pct", fmt_num(lo), fmt_num(hi)),
-        };
-        let mut v = Vec::new();
-        if b.ranked && self.pre.active() {
-            v.push(format!("{} preflop", band(self.pre)));
-        }
-        if !self.start.trim().is_empty() {
-            v.push(self.start.trim().to_string());
-        }
-        for (k, street) in ["flop", "turn"].iter().enumerate() {
-            if b.street_applies(k) && self.chain[k].active() {
-                v.push(format!("{} on the {street}", band(self.chain[k])));
-            }
-        }
-        let main = Band { lo: self.lo, hi: self.hi };
-        if main.active() {
-            v.push(band(main));
-        }
-        if b.ranked && !self.made.trim().is_empty() {
-            v.push(self.made.trim().to_string());
-        }
-        if v.is_empty() { "any hand".into() } else { v.join(" · ") }
-    }
-}
-
-/// What the boards allow a range to be filtered by.
+/// how far the boards are
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Boards {
-    /// hands are ranked on a board (or two), not preflop
-    pub ranked: bool,
+    /// 0 before the flop, 1 flop, 2 turn, 3 river; of the board that is
+    /// further, once both have a flop
+    pub street: usize,
     /// cards on the single board; 0 with a double board
     pub single: usize,
 }
 
 impl Boards {
     /// everything applies: for describing a range away from any table
-    pub const ALL: Boards = Boards { ranked: true, single: 5 };
-
-    /// does the flop (0) or turn (1) band apply? Only once a later street
-    /// is out, and only on a single board.
-    pub fn street_applies(&self, k: usize) -> bool {
-        self.single > 3 + k
-    }
+    pub const ALL: Boards = Boards { street: 3, single: 5 };
 }
 
 /// a range kept by name
@@ -179,8 +50,6 @@ pub struct Player {
     pub cards: [Card; 5],
     #[serde(flatten)]
     pub range: Range,
-    #[serde(skip)]
-    pub filters_open: bool,
 }
 
 /// zone of a card slot
@@ -212,6 +81,7 @@ pub struct Calc {
 
 /// the persisted part
 #[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Saved {
     pub players: Vec<Player>,
     pub board: Vec<Card>,
@@ -241,7 +111,7 @@ impl Calc {
     fn new_player(&mut self, mode: Mode) -> Player {
         let id = self.next_id;
         self.next_id += 1;
-        Player { id, mode, cards: [None; 5], range: Range::default(), filters_open: false }
+        Player { id, mode, cards: [None; 5], range: Range::default() }
     }
 
     /* ---------------- persistence ---------------- */
@@ -285,6 +155,8 @@ impl Calc {
         c.dbl = saved.dbl;
         c.dedupe();
         c.active = c.next_active(None);
+        let street = c.boards().street;
+        c.players.iter_mut().for_each(|p| p.range.settle(street));
         c
     }
 
@@ -589,17 +461,18 @@ impl Calc {
 
     pub fn boards(&self) -> Boards {
         let (nb, nb2) = self.counts();
-        Boards { ranked: nb >= 3 && (!self.dbl || nb2 >= 3), single: if self.dbl { 0 } else { nb } }
+        let street = if nb < 3 || self.dbl && nb2 < 3 { 0 } else { nb.max(nb2) - 2 };
+        Boards { street, single: if self.dbl { 0 } else { nb } }
     }
 
     /// why the setup can't be calculated yet, or None
     pub fn validate(&self, ranks_loaded: bool) -> Option<String> {
         let (nb, nb2) = self.counts();
         if nb == 1 || nb == 2 {
-            return Some(format!("Board{} needs 3, 4 or 5 cards (or none)", if self.dbl { " A" } else { "" }));
+            return Some(format!("The {}board needs 3, 4 or 5 cards, or none.", if self.dbl { "first " } else { "" }));
         }
         if self.dbl && (nb2 == 1 || nb2 == 2) {
-            return Some("Board B needs 3, 4 or 5 cards (or none)".into());
+            return Some("The second board needs 3, 4 or 5 cards, or none.".into());
         }
         for (i, p) in self.players.iter().enumerate() {
             match p.mode {
@@ -608,7 +481,7 @@ impl Calc {
                     if n < 5 {
                         let k = 5 - n;
                         return Some(format!(
-                            "Player {} needs {k} more card{} — pick from the deck or type e.g. A then H for A♥",
+                            "Player {} needs {k} more card{}.",
                             i + 1,
                             if k == 1 { "" } else { "s" }
                         ));
@@ -616,27 +489,14 @@ impl Calc {
                 }
                 Mode::Range => {
                     let (r, b) = (&p.range, self.boards());
-                    if r.hi <= r.lo {
-                        return Some(format!("Player {}: the range is empty", i + 1));
+                    if let Some(e) = r.problem(b) {
+                        return Some(format!("Player {}, {e}", i + 1));
                     }
-                    let empty = |x: Band| x.hi <= x.lo;
-                    if b.ranked && empty(r.pre) || (0..2).any(|k| b.street_applies(k) && empty(r.chain[k])) {
-                        return Some(format!("Player {}: a street filter is empty", i + 1));
-                    }
-                    if let Err(e) = HandExpr::parse(&r.start, Scope::Start) {
-                        return Some(format!("Player {}, starting hands: {e}", i + 1));
-                    }
-                    if let (true, Err(e)) = (b.ranked, HandExpr::parse(&r.made, Scope::Board)) {
-                        return Some(format!("Player {}, on this board: {e}", i + 1));
-                    }
-                    if nb == 0 && (!self.dbl || nb2 == 0) && !ranks_loaded {
-                        return Some("Preflop ranges need the rank table — build it once in Settings".into());
-                    }
-                    if b.ranked && r.pre.active() && !ranks_loaded {
-                        return Some("The preflop filter needs the rank table — build it once in Settings".into());
+                    if r.needs_table(b.street) && !ranks_loaded {
+                        return Some("Preflop ranges need the rank table.".into());
                     }
                     if self.dbl && (nb > 0) != (nb2 > 0) {
-                        return Some("Double-board ranges need both boards set (or both empty)".into());
+                        return Some("With a range, both boards need a flop, or neither.".into());
                     }
                 }
                 Mode::Random => {}
@@ -682,7 +542,7 @@ pub enum Pick {
     Dealt { to: Slot, displaced: Option<u8> },
 }
 
-fn fmt_num(v: f64) -> String {
+pub fn fmt_num(v: f64) -> String {
     if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") }
 }
 
@@ -696,7 +556,7 @@ pub fn player_spec(p: &Player, b: Boards) -> String {
 
 pub fn player_label(p: &Player, b: Boards) -> String {
     match p.mode {
-        Mode::Random => "Random hand".into(),
+        Mode::Random => "Any hand".into(),
         Mode::Range => p.range.label(b),
         Mode::Hand => cards_str(&p.cards),
     }
@@ -771,6 +631,7 @@ pub fn parse_loose(text: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::range::Band;
 
     fn ids(s: &str) -> Vec<u8> {
         plo5::cards::parse_cards(s, 52).unwrap().into_iter().map(|c| c as u8).collect()
@@ -829,38 +690,25 @@ mod tests {
         c.set_mode(1, Mode::Range);
         assert!(c.validate(false).unwrap().contains("rank table"));
         assert_eq!(c.validate(true), None);
-        c.players[1].range = Range { lo: 40.0, chain: [Band { lo: 0.0, hi: 50.0 }, Band::FULL], ..Range::default() };
-        // the flop band means nothing until the turn is out
-        assert_eq!(player_spec(&c.players[1], c.boards()), "40-100");
+        c.players[1].range.streets[0].band = Band::new(0, 50);
+        c.players[1].range.streets[1].band = Band::new(40, 100);
+        assert_eq!(player_spec(&c.players[1], c.boards()), "0-100");
         c.set_boards(&ids("Qh7d2s9c"), &[]);
+        assert_eq!(c.boards(), Boards { street: 2, single: 4 });
         assert_eq!(player_spec(&c.players[1], c.boards()), "0-50>40-100");
+        assert_eq!(c.validate(false), None);
         assert!(c.equity_query(1000, 10, true, 1176).starts_with("players=AhAdKcKd7c%2C0-50%3E40-100&board=Qh7d2s9c&"));
+        // two boards take the band of the street they are on
         c.set_double(true);
+        assert_eq!(c.boards().street, 0);
+        c.set_boards(&ids("Qh7d2s9c"), &ids("3c4c5c"));
         assert_eq!(player_spec(&c.players[1], c.boards()), "40-100");
-    }
-
-    #[test]
-    fn range_filters() {
-        let mut c = Calc::default();
-        deal(&mut c, "AhAdKcKd7c");
-        c.set_mode(1, Mode::Range);
-        c.players[1].range = Range { pre: Band { lo: 60.0, hi: 100.0 }, start: " AA:ds, KK ".into(), made: "set,nfd".into(), ..Range::default() };
-        // no board: only the starting hands apply
-        assert_eq!(player_spec(&c.players[1], c.boards()), "[;AA:ds, KK]0-100");
-        assert_eq!(c.validate(true), None);
-        c.set_boards(&ids("Qh7d2s"), &[]);
-        let spec = player_spec(&c.players[1], c.boards());
-        assert_eq!(spec, "[60-100;AA:ds, KK]0-100{set,nfd}");
-        assert!(plo5::api::parse_player_spec(&spec).is_ok());
-        assert_eq!(c.players[1].range.label(c.boards()), "top 40% preflop · AA:ds, KK · set,nfd");
-        assert!(c.players[1].range.narrowed(c.boards()));
-        assert!(c.validate(false).unwrap().contains("preflop filter needs the rank table"));
-        assert_eq!(c.validate(true), None);
-        c.players[1].range.made = "sets".into();
+        c.players[1].range.pre = Band::new(60, 100);
+        assert!(c.validate(false).unwrap().contains("rank table"));
+        c.players[1].range.streets[1].made = "sets".into();
         assert!(c.validate(true).unwrap().contains("“sets” is not a hand type"));
         c.players[1].range.start = "fd".into();
         assert!(c.validate(true).unwrap().contains("depends on the board"));
-        assert_eq!(Range::default().label(Boards::ALL), "any hand");
     }
 
     #[test]
@@ -883,17 +731,19 @@ mod tests {
         assert_eq!(c.board, [None, Some(3), Some(4), None, None]);
     }
 
-    /// what one version saves, it can read back; and state from before the
-    /// range filters existed (the test above) still loads
+    /// a file from before streets were kept apart: the band was about the
+    /// street the table was on
     #[test]
-    fn ranges_survive_saving() {
-        let mut c = Calc::default();
-        c.set_mode(0, Mode::Range);
-        let r = Range { lo: 30.0, hi: 90.0, pre: Band { lo: 50.0, hi: 100.0 }, start: "rundown".into(), made: "wrap".into(), ..Range::default() };
-        c.players[0].range = r.clone();
+    fn old_ranges_go_to_their_street() {
+        let file = |board: &str| {
+            let text = format!(r#"{{"players":[{{"mode":"Range","cards":[null,null,null,null,null],"lo":60,"hi":100,"made":"fd"}}],"board":{board}}}"#);
+            Calc::revive(serde_json::from_str(&text).unwrap())
+        };
+        let c = file("[2,3,8]");
+        assert_eq!(player_spec(&c.players[0], c.boards()), "60-100{fd}");
+        assert_eq!(file("[2,3,8]").players[0].range.pre, Band::FULL);
+        assert_eq!(file("[]").players[0].range.pre, Band::new(60, 100));
         let text = serde_json::to_string(&c.saved()).unwrap();
-        assert_eq!(Calc::revive(serde_json::from_str(&text).unwrap()).players[0].range, r);
-        let bad = Range { lo: -5.0, hi: 900.0, start: "x".repeat(5000), ..Range::default() }.sane();
-        assert_eq!((bad.lo, bad.hi, bad.start.len()), (0.0, 100.0, 0));
+        assert_eq!(Calc::revive(serde_json::from_str(&text).unwrap()).players[0].range, c.players[0].range);
     }
 }

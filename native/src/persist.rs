@@ -18,18 +18,23 @@ pub struct Settings {
     pub four_color: bool,
     pub reduced_motion: bool,
     pub view: usize,
-    pub deck_open: bool,
     /// rank flops over every runout instead of a sample
     pub exact_flops: bool,
     /// stack-off trainer: which hands are played preflop (index)
     pub trainer_pre: usize,
+    pub trainer_margin: u32,
+    /// guess-equity trainer: street, opponents, what they hold, two boards
+    pub quiz: [i32; 3],
+    pub quiz_double: bool,
     /// 0 automatic, 1 GPU, 2 software (see platform.rs)
     pub renderer: usize,
+    /// where Poker Solver is, if the user showed it
+    pub solver: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { precision: 1, auto: true, build_ranks: true, four_color: true, reduced_motion: false, view: 0, deck_open: true, exact_flops: true, trainer_pre: 2, renderer: 0 }
+        Settings { precision: 1, auto: true, build_ranks: true, four_color: true, reduced_motion: false, view: 0, exact_flops: true, trainer_pre: 2, trainer_margin: 5, quiz: [2, 0, 0], quiz_double: false, renderer: 0, solver: String::new() }
     }
 }
 
@@ -111,6 +116,33 @@ pub fn save_state(p: &Path, s: &State) {
     }
 }
 
+/// Poker Solver's program: where the user said, or near this one, or in the
+/// usual folders of the drives in use.
+pub fn find_solver(told: &str) -> Option<PathBuf> {
+    let told = PathBuf::from(told);
+    if told.is_file() {
+        return Some(told);
+    }
+    let exe = std::env::current_exe().ok();
+    let mut roots: Vec<PathBuf> = exe.iter().flat_map(|e| e.ancestors().skip(1)).map(Path::to_path_buf).collect();
+    if cfg!(windows) {
+        roots.extend(["C:\\", "D:\\", "E:\\"].map(PathBuf::from));
+        roots.extend(["ProgramFiles", "LOCALAPPDATA"].iter().filter_map(std::env::var_os).map(PathBuf::from));
+    }
+    roots.extend(dirs::home_dir());
+    solver_in(&roots)
+}
+
+fn solver_in(roots: &[PathBuf]) -> Option<PathBuf> {
+    let exe = format!("poker-solver{}", std::env::consts::EXE_SUFFIX);
+    let folders = ["", "Poker Solver", "poker-solver", "PokerSolver"];
+    roots
+        .iter()
+        .flat_map(|r| folders.iter().map(move |f| r.join(f)))
+        .flat_map(|d| [d.join(&exe), d.join("target").join("release").join(&exe)])
+        .find(|p| p.is_file())
+}
+
 /// plo5config.ini (written by plo5setup): threads + trial presets
 pub fn read_config(path: Option<&Path>) -> (usize, Presets) {
     let mut threads = 0usize;
@@ -134,4 +166,28 @@ pub fn read_config(path: Option<&Path>) -> (usize, Presets) {
         }
     }
     (threads, presets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_solver() {
+        let dir = std::env::temp_dir().join(format!("plo5-solver-{}", std::process::id()));
+        let at = dir.join("Poker Solver").join("target").join("release");
+        std::fs::create_dir_all(&at).unwrap();
+        assert_eq!(solver_in(std::slice::from_ref(&dir)), None);
+        let exe = at.join(format!("poker-solver{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(solver_in(std::slice::from_ref(&dir)), Some(exe.clone()));
+        assert_eq!(find_solver(&exe.display().to_string()), Some(exe));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn old_settings_load() {
+        let s: State = serde_json::from_str(r#"{"settings":{"precision":2,"deck_open":false,"view":3},"stats":{"eq_n":4}}"#).unwrap();
+        assert_eq!((s.settings.precision, s.settings.view, s.settings.quiz[0], s.stats.eq_n), (2, 3, 2, 4));
+    }
 }

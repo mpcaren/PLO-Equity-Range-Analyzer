@@ -1,0 +1,290 @@
+// Ranges: paint a player's range over all hands of a street, or build it
+// from what the hands are.
+
+import { ScrollView } from "std-widgets.slint";
+import { Data, Theme, Motion, Ease } from "data.slint";
+import { HandChips } from "cards.slint";
+import { Panel, Heading, Dim, Btn, Chip, Pills, Link, Spinner, NumInput, TextField, RangeSlider } from "widgets.slint";
+import { RangeSheet } from "sheets.slint";
+import { Felt } from "felt.slint";
+import { CalcButton } from "calculator.slint";
+
+component Left inherits VerticalLayout {
+    property <bool> small: self.width < 640px || Data.nplayers > 3;
+    property <bool> is-range: Data.sel-mode == 1;
+    spacing: 8px;
+    HorizontalLayout {
+        height: 34px;
+        VerticalLayout {
+            alignment: center;
+            Pills { small: root.small; label: "Player"; labels: Data.player-tabs; current: Data.sel-p; selected(i) => { Data.select-player(i); } }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if Data.rg-busy: VerticalLayout { alignment: center; padding-right: 10px; Spinner { } }
+        VerticalLayout {
+            alignment: center;
+            Pills {
+                small: root.small;
+                label: "Street";
+                labels: Data.rg-streets == 1 ? ["Before the flop"] : Data.rg-streets == 2 ? ["Before the flop", "On this flop"]
+                    : Data.rg-streets == 3 ? ["Before the flop", "On this flop", "On the turn"] : ["Before the flop", "Flop", "Turn", "River"];
+                current: Data.rg-street;
+                selected(i) => { Data.rg-show(i); }
+            }
+        }
+    }
+    Rectangle {
+        vertical-stretch: 1;
+        min-height: 367px;
+        RangeSheet { cells: Data.rg-cells; pc: Theme.pc(Data.sel-p); enabled: root.is-range; opacity: root.is-range ? 1 : 0.35; }
+        if !root.is-range: Rectangle {
+            width: 340px;
+            height: 118px;
+            border-radius: 18px;
+            background: Theme.panel;
+            VerticalLayout {
+                alignment: center;
+                padding: 16px;
+                spacing: 12px;
+                Text { text: "P" + (Data.sel-p + 1) + (Data.sel-mode == 0 ? " holds one hand." : " can hold any hand."); color: Theme.text; font-size: 15px; horizontal-alignment: center; }
+                HorizontalLayout { alignment: center; Btn { main: true; text: "Give P" + (Data.sel-p + 1) + " a range"; clicked => { Data.set-mode(Data.sel-p, 1); } } }
+            }
+        }
+    }
+    Dim { height: 18px; text: Data.rg-caption; overflow: elide; }
+    HorizontalLayout {
+        height: 38px;
+        spacing: 6px;
+        TextField {
+            horizontal-stretch: 1;
+            label: "The range as text";
+            placeholder: root.is-range ? "" : "No range";
+            value: Data.rg-text;
+            error: Data.rg-err != "";
+            edited(t) => { Data.rg-edit(t); }
+            accepted(t) => { Data.done-typing(); }
+        }
+        VerticalLayout { alignment: center; Btn { text: "All"; label: "Paint everything in"; enabled: root.is-range; clicked => { Data.rg-paint-all(true); } } }
+        VerticalLayout { alignment: center; Btn { text: "None"; label: "Paint everything out"; enabled: root.is-range; clicked => { Data.rg-paint-all(false); } } }
+    }
+    HorizontalLayout {
+        height: 20px;
+        Text {
+            text: Data.rg-err != "" ? Data.rg-err : Data.rg-foot;
+            color: Data.rg-err != "" ? Theme.bad : Theme.dim;
+            font-size: 13px;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            accessible-live-region: polite;
+        }
+        Link { height: 20px; text: "Hand types"; label: "Explain hand types"; clicked => { Data.types-open = true; } }
+    }
+}
+
+// from and to, for a band the buttons do not offer
+component Band inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> what;
+    in property <int> lo;
+    in property <int> hi;
+    callback edited(int, int);
+    height: 34px;
+    spacing: 10px;
+    Dim { text: root.what; }
+    NumInput { label: root.label + ": from percentile"; value: root.lo; edited(v) => { root.edited(min(v, root.hi - 1), root.hi); } }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        RangeSlider { label: root.label; lo: root.lo; hi: root.hi; pc: Theme.pc(Data.sel-p); range-changed(a, b) => { root.edited(a, b); } }
+    }
+    NumInput { label: root.label + ": to percentile"; value: root.hi; edited(v) => { root.edited(root.lo, max(v, root.lo + 1)); } }
+}
+
+component PreflopPanel inherits Panel {
+    property <bool> own;                 // "My own" was pressed
+    property <bool> band: own || Data.rg-pre-own;
+    property <bool> small: self.width < 660px;
+    HorizontalLayout {
+        Heading { text: "Before the flop"; horizontal-stretch: 1; }
+        Dim { text: Data.rg-pre-combos; }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        Chip { small: true; text: "All"; label: "All hands before the flop"; on: !root.band && Data.rg-pre-lo == 0; clicked => { root.own = false; Data.rg-band(0, 0, 100); } }
+        for k in [50, 40, 30, 20, 10]: Chip { small: true; text: "Top " + k + "%"; label: "Top " + k + "% before the flop"; on: !root.band && Data.rg-pre-lo == 100 - k; clicked => { root.own = false; Data.rg-band(0, 100 - k, 100); } }
+        Chip { small: true; text: "My own"; label: "My own part of the hands before the flop"; on: root.band; clicked => { root.own = !root.own; Data.rg-show(0); } }
+    }
+    if root.band: Band { what: "From"; label: "Before the flop"; lo: Data.rg-pre-lo; hi: Data.rg-pre-hi; edited(a, b) => { Data.rg-band(0, a, b); } }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        Dim { text: "Only"; }
+        for t in [
+            { term: "pp", name: "Pairs" }, { term: "AA", name: "Aces" }, { term: "rundown", name: "Rundowns" },
+            { term: "ds", name: "Double-suited" }, { term: "sa", name: "Suited ace" },
+        ]: Chip { small: true; text: t.name; on: Data.has-term(Data.rg-start, t.term); clicked => { Data.rg-toggle(false, t.term); } }
+    }
+}
+
+component StreetPanel inherits Panel {
+    property <bool> own;
+    property <bool> band: own || Data.rg-own;
+    property <bool> small: self.width < 700px;
+    property <string> where: Data.rg-board-street == 1 ? "On this flop" : Data.rg-board-street == 2 ? "On the turn" : "On the river";
+    HorizontalLayout {
+        Heading { text: root.where + ", any of"; horizontal-stretch: 1; }
+        Dim { text: Data.rg-combos; }
+    }
+    HorizontalLayout {
+        spacing: root.small ? 4px : 6px;
+        alignment: start;
+        for t in Data.rg-board-street == 3 ? [
+            { term: "2p+", name: "Two pair+" }, { term: "set", name: "Set" }, { term: "trips", name: "Trips" }, { term: "straight", name: "Straight" },
+            { term: "flush", name: "Flush" }, { term: "full+", name: "Full house+" }, { term: "overpair", name: "Overpair" },
+        ] : [
+            { term: "2p+", name: "Two pair+" }, { term: "set", name: "Set" }, { term: "wrap", name: "Wrap" }, { term: "oe", name: "Open-ended" },
+            { term: "fd", name: "Flush draw" }, { term: "nfd", name: "Nut flush draw" }, { term: "overpair", name: "Overpair" },
+        ]: Chip { small: true; pad-x: root.small ? 8px : 11px; text: t.name; on: Data.has-term(Data.rg-made, t.term); clicked => { Data.rg-toggle(true, t.term); } }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        Dim { text: "Goes on with"; }
+        Chip { small: true; text: "All"; label: "Goes on with everything"; on: !root.band && Data.rg-lo == 0; clicked => { root.own = false; Data.rg-band(1, 0, 100); } }
+        for k in [80, 60, 40, 20]: Chip { small: true; text: "Best " + k + "%"; label: "Goes on with the best " + k + "%"; on: !root.band && Data.rg-lo == 100 - k; clicked => { root.own = false; Data.rg-band(1, 100 - k, 100); } }
+        Chip { small: true; text: "My own"; label: "My own part of the hands left"; on: root.band; clicked => { root.own = !root.own; } }
+    }
+    if root.band: Band { what: "From"; label: root.where; lo: Data.rg-lo; hi: Data.rg-hi; edited(a, b) => { Data.rg-band(1, a, b); } }
+    // how many hands have each, in two columns
+    if Data.rg-bars.length > 0: bars := Rectangle {
+        height: ceil(Data.rg-bars.length / 2) * 23px;
+        for b[i] in Data.rg-bars: HorizontalLayout {
+            x: mod(i, 2) * (bars.width / 2 + 10px);
+            y: floor(i / 2) * 23px;
+            width: bars.width / 2 - 10px;
+            height: 23px;
+            spacing: 8px;
+            Text { width: 98px; text: b.name; color: Theme.text; font-size: 14px; vertical-alignment: center; overflow: elide; }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                track := Rectangle {
+                    height: 12px;
+                    border-radius: 4px;
+                    background: Theme.raised;
+                    clip: true;
+                    Rectangle { x: 0; width: track.width * clamp(b.h, 0, 1); background: Theme.pc(Data.sel-p); animate width { duration: Motion.med; easing: Ease.smooth; } }
+                }
+            }
+            Text { width: 56px; text: b.count; color: Theme.text; font-size: 14px; horizontal-alignment: right; vertical-alignment: center; }
+            Dim { width: 34px; text: b.pct; horizontal-alignment: right; }
+        }
+    }
+}
+
+component SamplesPanel inherits Panel {
+    HorizontalLayout {
+        height: 28px;
+        Heading { text: "Hands from this range"; horizontal-stretch: 1; }
+        VerticalLayout { alignment: center; Btn { small: true; text: "Deal six more"; clicked => { Data.rg-deal(); } } }
+    }
+    Rectangle {
+        height: 3 * 28px;
+        for s[i] in Data.rg-samples: HorizontalLayout {
+            x: mod(i, 2) * (parent.width / 2 + 6px);
+            y: floor(i / 2) * 28px;
+            width: parent.width / 2 - 6px;
+            height: 26px;
+            spacing: 10px;
+            HandChips { cards: s.cards; card-h: 24px; }
+            Text { text: s.name; color: Theme.text; font-size: 14px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
+        }
+        if Data.rg-samples.length == 0: Dim { x: 0; y: 0; text: Data.rg-busy ? "Dealing…" : Data.rg-foot != "" ? "This range holds no hand." : ""; }
+    }
+}
+
+component Right inherits Rectangle {
+    in property <bool> live;
+    felt := Felt { y: 0; live: root.live; height: 212px; }
+    sv := ScrollView {
+        y: felt.height + 8px;
+        height: root.height - self.y - 46px - 34px - 16px;
+        content-width: self.visible-width;
+        content-height: max(self.visible-height, col.preferred-height);
+        mouse-drag-pan-enabled: false;
+        col := VerticalLayout {
+            width: sv.visible-width;
+            spacing: 8px;
+            alignment: start;
+            if Data.sel-mode == 1: PreflopPanel { }
+            if Data.sel-mode == 1 && Data.rg-board-street > 0: StreetPanel { }
+            if Data.sel-mode == 1 && Data.rg-board-street == 0: Panel {
+                Heading { text: "After the flop"; }
+                HorizontalLayout {
+                    Dim { text: "Deal a flop to choose by what the hands make on it."; horizontal-stretch: 1; }
+                    Btn { small: true; text: "Deal a flop"; enabled: !Data.busy-board; clicked => { Data.deal-board(3); } }
+                }
+            }
+            if Data.sel-mode == 1: SamplesPanel { }
+            if Data.sel-mode != 1: Panel {
+                spacing: 2px;
+                Heading { text: "Or start from a saved range"; height: 26px; }
+                for r[i] in Data.ranges: HorizontalLayout {
+                    height: 40px;
+                    spacing: 12px;
+                    Text { width: 220px; text: r.name; color: Theme.text; font-size: 14px; vertical-alignment: center; overflow: elide; }
+                    Dim { text: r.what; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
+                    VerticalLayout { alignment: center; Btn { small: true; text: "Use"; label: "Give P" + (Data.sel-p + 1) + " " + r.name; clicked => { Data.use-range(i); } } }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        y: root.height - 46px - 8px - 34px;
+        height: 34px;
+        spacing: 6px;
+        Dim { text: "Saved"; }
+        saved := Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+            HorizontalLayout {
+                x: 0;
+                y: 3px;
+                height: 28px;
+                width: self.preferred-width;
+                spacing: 6px;
+                alignment: start;
+                for r[i] in Data.ranges: Chip { small: true; text: r.name; label: "Use the saved range " + r.name; on: r.current; clicked => { Data.use-range(i); } }
+            }
+        }
+        VerticalLayout { alignment: center; Link { text: "All saved"; label: "All saved ranges"; clicked => { Data.open-ranges(); } } }
+    }
+    HorizontalLayout {
+        y: root.height - 46px;
+        height: 46px;
+        spacing: 10px;
+        CalcButton { }
+        VerticalLayout { alignment: center; Btn { text: "Save range"; enabled: Data.sel-mode == 1; clicked => { Data.open-ranges(); } } }
+        Text {
+            text: Data.notice != "" ? Data.notice : Data.run-meta;
+            color: Data.notice-kind == 2 ? Theme.bad : Theme.dim;
+            font-size: 13px;
+            wrap: word-wrap;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+        }
+    }
+}
+
+export component RangesView inherits Rectangle {
+    in property <bool> live;
+    property <length> gap: 12px;
+    property <length> left: (self.width - gap) * (self.width < 1200px ? 0.46 : 0.51);
+    Left { x: 0; width: root.left; height: root.height; }
+    Right { x: root.left + root.gap; width: root.width - self.x; height: root.height; live: root.live; }
+}

@@ -1,0 +1,166 @@
+// The table: a seat for each player round the felt, the board in the middle.
+
+import { Theme, Motion, Ease, Data, PlayerData } from "data.slint";
+import { IconKind } from "icons.slint";
+import { CardRow } from "cards.slint";
+import { KeyFocus, IconBtn, FadeIn } from "widgets.slint";
+
+component Seat inherits Rectangle {
+    in property <PlayerData> p;
+    in property <int> pi;
+    in property <bool> on;
+    in property <bool> wide;             // the cards beside the name, not under it
+    in property <bool> live;
+    property <length> disc: root.height >= 60px ? 46px : 38px;
+    property <length> inner: root.width - disc - 8px - 10px - 18px;
+    property <length> card-w: min(30px, (inner - 16px) / 5);
+    border-radius: self.height / 2;
+    background: on ? Theme.sheet : Theme.panel;
+    border-width: 2px;
+    border-color: on ? Theme.sheet : ta.has-hover ? Theme.accent : Theme.panel;
+    animate background, border-color { duration: Motion.fast; }
+    animate x, y, width { duration: Motion.med; easing: Ease.smooth; }
+    accessible-role: button;
+    accessible-label: "Player " + (pi + 1) + ": " + p.name + (p.sub != "" ? ", " + p.sub : "");
+    accessible-checkable: true;
+    accessible-checked: on;
+    accessible-action-default => { Data.select-player(root.pi); }
+    KeyFocus { ring-radius: root.border-radius; activated => { Data.select-player(root.pi); } }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { Data.select-player(root.pi); } }
+    Rectangle {
+        x: 8px;
+        y: (root.height - self.height) / 2;
+        width: root.disc;
+        height: root.disc;
+        border-radius: self.width / 2;
+        background: Theme.pc(root.pi);
+        Text { accessible-role: none; text: "P" + (root.pi + 1); color: Theme.ink; font-size: 15px; font-weight: 700; }
+    }
+    VerticalLayout {
+        x: root.disc + 18px;
+        width: root.wide && root.p.mode == 0 ? root.inner - 5 * 30px - 20px - 8px : root.inner;
+        height: root.height;
+        alignment: center;
+        spacing: root.p.mode == 0 && !root.wide ? 2px : 0px;
+        Text {
+            accessible-role: none;
+            text: root.p.name;
+            color: root.on ? Theme.ink : Theme.text;
+            font-size: (root.wide || root.p.mode != 0) && root.p.name.character-count <= 34 ? 15px : 13px;
+            font-weight: 700;
+            overflow: elide;
+        }
+        if (root.wide || root.p.mode != 0) && root.p.sub != "": Text {
+            accessible-role: none;
+            text: root.p.sub;
+            color: root.on ? Theme.ink-soft : Theme.dim;
+            font-size: 13px;
+            overflow: elide;
+        }
+        if root.p.mode == 0 && !root.wide: HorizontalLayout {
+            alignment: start;
+            CardRow { cards: root.p.cards; zone: 0; p: root.pi; live: root.live; on-light: root.on; card-w: root.card-w; card-h: 25px; spacing: 4px; }
+        }
+    }
+    if root.wide && root.p.mode == 0: CardRow {
+        x: root.width - self.width - 20px;
+        y: (root.height - self.height) / 2;
+        width: 5 * 30px + 20px;
+        height: 25px;
+        cards: root.p.cards;
+        zone: 0;
+        p: root.pi;
+        live: root.live;
+        on-light: root.on;
+        card-w: 30px;
+        card-h: 25px;
+    }
+}
+
+component AddSeat inherits Rectangle {
+    width: 50px;
+    height: 50px;
+    border-radius: 25px;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.accent : #8fd0bf;
+    background: ta.has-hover ? #ffffff14 : transparent;
+    accessible-role: button;
+    accessible-label: "Add a player";
+    accessible-action-default => { Data.add-player(); }
+    Text { accessible-role: none; text: "+"; color: Theme.text; font-size: 22px; }
+    KeyFocus { ring-radius: 25px; activated => { Data.add-player(); } }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { Data.add-player(); } }
+}
+
+export component Felt inherits Rectangle {
+    in property <bool> live;             // on screen
+    in property <length> seat-h: self.height > 230px ? 62px : 56px;
+    property <int> n: Data.nplayers;
+    property <length> iw: self.width - 12px;
+    property <length> ih: self.height - 16px;
+    property <length> edge: 12px;
+    property <length> free: iw - 2 * edge;
+    // P1 sits at the bottom; the others go round from the top left
+    pure function seat-w(i: int) -> length {
+        return i == 0 && n <= 4 ? min(528px, free - 2 * 62px) : n <= 3 ? min(290px, (free - 16px) / 2) : min(290px, (free - 16px) / 3);
+    }
+    pure function seat-x(i: int) -> length {
+        if (i == 0 || (i == 1 && n == 2) || (i == 2 && n > 3)) { return (iw - seat-w(i)) / 2; }
+        if (i == 1 || i == 4) { return edge; }
+        return iw - edge - seat-w(i);
+    }
+    pure function seat-y(i: int) -> length { return i == 0 || i > 3 ? ih - edge - seat-h : edge; }
+    property <length> board-h: min(50px, ih - 2 * seat-h - 2 * edge - 12px);
+    accessible-role: region;
+    accessible-label: "Table";
+    height: 246px;
+    vertical-stretch: 0;
+    border-radius: 62px;
+    background: Theme.rail-edge;
+    Rectangle { height: root.height - 4px; y: 0; border-radius: 62px; background: Theme.rail; }
+    Rectangle {
+        x: 6px;
+        y: 6px;
+        width: root.iw;
+        height: root.ih;
+        border-radius: 56px;
+        background: Theme.felt;
+        border-width: 1px;
+        border-color: Theme.felt-line;
+
+        for p[i] in Data.players: Seat {
+            p: p;
+            pi: i;
+            on: Data.sel-p == i;
+            live: root.live;
+            wide: i == 0 && root.n <= 4;
+            width: root.seat-w(i);
+            height: root.seat-h;
+            x: root.seat-x(i);
+            y: root.seat-y(i);
+        }
+        // take the chosen player off the table
+        if root.n > 2: IconBtn {
+            size: 22px;
+            icon-size: 11px;
+            icon: IconKind.x;
+            ink: Theme.text;
+            background: Theme.rail-edge;
+            x: root.seat-x(Data.sel-p) + root.seat-w(Data.sel-p) - 20px;
+            y: root.seat-y(Data.sel-p) - 6px;
+            label: "Remove player " + (Data.sel-p + 1);
+            clicked => { Data.remove-player(Data.sel-p); }
+        }
+        if root.n < 5: AddSeat { x: root.edge; y: root.ih - root.edge - (root.seat-h + self.height) / 2; }
+        if root.n < 6: AddSeat { x: root.iw - root.edge - self.width; y: root.ih - root.edge - (root.seat-h + self.height) / 2; }
+
+        HorizontalLayout {
+            y: root.edge + root.seat-h + (root.ih - 2 * root.edge - 2 * root.seat-h - root.board-h) / 2;
+            height: root.board-h;
+            spacing: 34px;
+            alignment: center;
+            CardRow { cards: Data.board; zone: 1; live: root.live; card-w: 0.74 * root.board-h; card-h: root.board-h; }
+            if Data.dbl: CardRow { cards: Data.board2; zone: 2; live: root.live; card-w: 0.74 * root.board-h; card-h: root.board-h; }
+        }
+    }
+}

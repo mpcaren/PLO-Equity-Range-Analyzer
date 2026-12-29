@@ -8,10 +8,12 @@ native program for Windows and Linux, written in Rust.
   otherwise simulated; a million deals usually take a fraction of a second.
 - **Ranges** by strength ("the top 30%") on the current board, narrowed by
   how the hands were played before the flop and on each street, and by type:
-  `AA:ds, rundown` or, on the board, `set, nfd:wrap`. Save the ones you use.
-- **Analysis**: what every next card does to your equity, how equity is
-  spread over a range, and what hands everyone ends up with.
+  `AA:ds, rundown` or, on the board, `set, nfd:wrap`. Paint them on a grid,
+  and save the ones you use.
+- **Analysis**: what every next card and every river does to your equity,
+  how equity is spread over a range, and what hands everyone ends up with.
 - **Trainers**: guess your equity, or decide whether to stack off.
+- **Looks like Poker Solver**, and opens it with one click.
 
 ## Get it
 

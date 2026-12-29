@@ -1,82 +1,80 @@
 // Shared data model, theme and motion settings. The Rust side fills the
 // `Data` global and handles its callbacks; components bind to it directly.
 
-export struct HtSeg { x: float, w: float, color: color }
-export struct DonutSeg { start: float, len: float, color: color }
-export struct LegendRow { who: string, what: string, val: string, color: color }
-export struct HtRow { who: string, color: color, segs: [HtSeg], vals: [string] }
 export struct Flight { card: int, x: length, y: length, w: length, h: length }
 export struct Toast { id: int, text: string, kind: int }
 export struct Preset { name: string, sub: string }
-export struct RangeItem { name: string, what: string, example: bool }
+export struct RangeItem { name: string, what: string, example: bool, current: bool }
 export struct TypeHelp { term: string, meaning: string }
-// one card of the next-card map; `out` = it cannot come
-export struct NextCell { card: int, out: bool, eq: float, delta: float, fill: color, ink: color }
-export struct Curve {
-    who: string, what: string, color: color,
-    path: string,         // on a plot-w x plot-h grid
-    label-y: length,
-    mean: float,
-    vals: [float],        // equity at 0..100% of the way down the range
-    shares: [string],     // part of the range by equity: 80+, 60-80, 40-60, 20-40, less
-}
 
 export struct PlayerData {
     id: int,
     mode: int,            // 0 hand, 1 range, 2 random
     cards: [int],         // 5 slots, -1 = empty
-    lo: int, hi: int,
-    plo: int, phi: int,   // earlier streets' bands: preflop, flop, turn
-    flo: int, fhi: int, tlo: int, thi: int,
-    start: string,        // starting-hand types, and what is wrong with them
-    start-err: string,
-    made: string,         // hand types on the board, likewise
-    made-err: string,
-    combos: string,       // "12,345 hands" left in the range
-    filters-open: bool,
-    narrowed: bool,       // some filter is in effect
-    selected: bool,
-    has-res: bool,
-    equity: float, win: float, tie: float, ci: float,
-    pct: float,           // < 0 = no percentile
-    ht: [HtSeg],
-    leaving: bool,
+    name: string,         // "Aces with a flush draw", "Top 40% of hands"
+    sub: string,
 }
+// a player's result, in the coloured boxes
+export struct Total { n: int, color: color, has: bool, equity: float, win: float, tie: float, ci: float }
 
+// One card of a sheet of 52, spades first and aces left. `at` and `h` say
+// where its bar stands and how tall it is, in parts of the square.
+export struct SheetCell { card: int, out: bool, has: bool, at: float, h: float, num: string, fill: color }
+// one square of the runouts table
+export struct RunCell { label: string, has: bool, h: float, num: string, fill: color }
+// one hundredth of all hands: `on` = painted in, `h` = the part in the range
+export struct RangeCell { label: string, on: bool, h: float, pct: string }
+
+export struct Seg { x: float, w: float, color: color }
+export struct GroupRow { name: string, n: int, segs: [Seg], vals: [string] }
+export struct TypeCell { text: string, strong: bool, dim: bool, fill: color }
+export struct TypeRow { name: string, cells: [TypeCell] }
+export struct Curve {
+    who: string, what: string, color: color,
+    path: string,         // on a plot-w x plot-h grid
+    label-y: float,       // 0 top .. 1 bottom
+    mean: float,
+    vals: [float],        // equity at 0..100% of the way down the range
+    shares: [string],     // part of the range by equity: 80+, 60-80, 40-60, 20-40, less
+}
+export struct TypeBar { name: string, h: float, count: string, pct: string }
+export struct Sample { cards: [int], name: string }
+export struct StatRow { name: string, n: string, right: string, miss: string, strong: bool }
+
+// The colours, sizes and font are those of Poker Solver (crates/app/src/ui.rs
+// there), so the two programs look like one set.
 export global Theme {
-    out property <color> bg: #080c0a;
-    out property <color> bg2: #0b100e;
-    out property <color> surface: #101714;
-    out property <color> surface2: #141d19;
-    out property <color> surface3: #1b2621;
-    out property <color> line: #ffffff11;
-    out property <color> line2: #ffffff1c;
-    out property <color> text: #e8eee9;
-    out property <color> text2: #a5b2ab;
-    out property <color> text3: #6a7871;
-    out property <color> accent: #34d399;
-    out property <color> accent2: #10b981;
-    out property <color> accent-ink: #03150d;
-    out property <color> accent-soft: #34d3991f;
-    out property <color> gold: #f4c94c;
-    out property <color> danger: #f87171;
-    out property <color> warn: #fbbf24;
-    out property <color> felt1: #1d4936;
-    out property <color> felt2: #123022;
-    out property <color> felt3: #0b1f16;
+    out property <color> page: #0e5748;
+    out property <color> panel: #0a4539;
+    out property <color> raised: #135f4e;
+    out property <color> line: #1f7360;
+    out property <color> text: #f3fbf7;
+    out property <color> dim: #a9cdc0;
+    out property <color> accent: #ffcf5c;
+    out property <color> accent-hi: #ffdd8a;
+    out property <color> good: #7fe0c4;
+    out property <color> bad: #ffa597;
+    out property <color> chosen: #1f7a65;
+    // light surfaces and the ink on them
+    out property <color> sheet: #f7fbf8;
+    out property <color> ink: #12342c;
+    out property <color> ink-soft: #48665d;
+    out property <color> faint: #5c756e;
+    out property <color> empty: #e3ece8;
+    out property <color> felt: #17806a;
+    out property <color> felt-line: #3aa58d;
+    out property <color> rail: #74462f;
+    out property <color> rail-edge: #55321f;
+    out property <color> face: #fffdf8;
     in-out property <bool> four-color: true;
-    // drawing without the GPU: that renderer gives gradients square corners
-    // and stray dots, so rounded shapes are filled with one colour instead
-    in-out property <bool> flat: false;
-    out property <[color]> player-colors: [#5cb2ff, #ff7a93, #ffc65c, #b38cff, #3fe0c5, #a6e35e];
-    out property <[color]> cat-colors: [#64748b, #60a5fa, #22d3ee, #34d399, #a3e635, #facc15, #fb923c, #f472b6, #c084fc];
+    out property <[color]> player-colors: [#8dbcf5, #ffcf5c, #f2a08c, #73f5d5, #cf7bf5, #8db34a];
 
     // suit ink: clubs, diamonds, hearts, spades
-    public pure function ink(suit: int) -> color {
-        if (suit == 2) { return #d3263b; }
-        if (suit == 1) { return four-color ? #2563d6 : #d3263b; }
-        if (suit == 0) { return four-color ? #11905a : #1d2430; }
-        return #1d2430;
+    public pure function suit-ink(suit: int) -> color {
+        if (suit == 2) { return #d2333f; }
+        if (suit == 1) { return four-color ? #2a66c8 : #d2333f; }
+        if (suit == 0) { return four-color ? #2a8a4c : #1c2b27; }
+        return #1c2b27;
     }
     public pure function pc(p: int) -> color {
         return player-colors[mod(p, 6)];
@@ -85,27 +83,25 @@ export global Theme {
 
 export global Motion {
     in-out property <bool> reduced: false;
-    out property <duration> fast: reduced ? 0ms : 160ms;
-    out property <duration> med: reduced ? 0ms : 280ms;
-    out property <duration> slow: reduced ? 0ms : 650ms;
-    out property <duration> fade: reduced ? 90ms : 220ms;
+    out property <duration> fast: reduced ? 0ms : 140ms;
+    out property <duration> med: reduced ? 0ms : 260ms;
+    out property <duration> slow: reduced ? 0ms : 500ms;
+    out property <duration> fade: reduced ? 90ms : 200ms;
 }
 
 // easing curves (not exposed to Rust: easing values have no public API)
 export global Ease {
-    // gentle overshoot, like a damped spring
-    out property <easing> spring: cubic-bezier(0.34, 1.32, 0.64, 1);
     // fast start, long soft landing
     out property <easing> smooth: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 export global Data {
     /* ---- settings ---- */
+    // 0 calculator, 1 guess equity, 2 stack off, 3 settings, 4 ranges
     in-out property <int> view: 0;
     in-out property <int> precision: 1;
     in-out property <bool> auto-calc: true;
     in-out property <bool> build-ranks: true;
-    in-out property <bool> deck-open: true;
     in-out property <bool> exact-flops: true;
     in property <[Preset]> presets;
 
@@ -123,69 +119,61 @@ export global Data {
     in property <bool> rank-busy;
     in property <float> rank-frac;
     in property <string> rank-eta;
+    in property <string> solver-path;    // Poker Solver; "" = not found
 
-    /* ---- calculator ---- */
+    /* ---- the table ---- */
     in property <[PlayerData]> players;
     in property <int> nplayers;
+    in property <[string]> player-tabs: ["P1", "P2"];
+    in property <int> sel-p;
+    in property <int> sel-mode;          // what that player holds
     in property <[int]> board: [-1, -1, -1, -1, -1];
     in property <[int]> board2: [-1, -1, -1, -1, -1];
     in property <[int]> dead: [-1, -1, -1, -1, -1, -1];
     in property <bool> dbl;
     in property <[bool]> used;
-    in property <[bool]> hidden;
+    in property <[bool]> hidden;         // cards in the air
     in property <int> active-zone: -1;   // 0 player, 1 board, 2 board B, 3 dead
     in property <int> active-p;
     in property <int> active-i;
-    in property <int> sel-p;
     in property <string> deal-hint;
     in property <string> pending-rank;
     in property <bool> busy-board;
+    in property <int> nboard;            // cards on the single board
 
+    /* ---- the run ---- */
     in property <bool> calculating;
     in property <float> progress: -1;    // < 0 = indeterminate
     in property <string> run-meta;
-    in property <string> run-meta-bold;
     in property <bool> has-result;
     in property <bool> stale;
     in property <string> notice;
     in property <int> notice-kind;       // 0 none, 1 hint, 2 error, 3 stale
     in property <bool> can-calc;
-    in property <[DonutSeg]> donut;
-    in property <[LegendRow]> legend;
-    in property <string> donut-label;
-    in property <float> donut-value;
-    in property <color> donut-color;
-    in property <[HtRow]> ht-rows;
-    in property <[HtRow]> ht-rows-b;
+    in property <[Total]> totals;
+
+    /* ---- calculator: the sheet of cards ---- */
+    in-out property <int> map-mode;      // 0 equity, 1 change, 2 both cards to come
+    in property <bool> map-on;           // the sheet shows equities
+    in property <bool> map-rivers;       // both cards to come are open
+    in property <[SheetCell]> cells;
+    in property <[RunCell]> run-cells;
+    in property <string> map-caption;
+    in property <bool> map-busy;
+    in property <float> map-progress;
+    in property <[GroupRow]> groups;
+
+    /* ---- calculator: the tabs ---- */
+    in-out property <int> tab;           // 0 hand types, 1 graph, 2 dead cards, 3 find a hand
+    in property <[TypeRow]> ht-rows;
+    in property <[TypeRow]> ht-rows-b;
     in property <bool> ht-double;
-    in property <int> nboard;            // cards on the single board
-    in property <bool> ranked;           // hands are ranked on a board
-    in property <[string]> player-tabs: ["P1", "P2"];
-
-    /* ---- analysis window ---- */
-    in-out property <bool> an-open;
-    in-out property <int> an-tab;        // 0 hand types, 1 next card, 2 equity graph
-    in-out property <int> an-player;
-    in property <bool> an-busy;
-    in property <float> an-progress;
-    in property <string> an-msg;         // why there is nothing to show
-    in property <[NextCell]> next-cells;
-    in property <string> next-summary;
-    in property <string> next-scale;     // the change at full colour
-    in property <float> next-now;
+    in property <bool> graph-busy;
+    in property <float> graph-progress;
+    in property <string> graph-msg;      // why there is nothing to show
     in property <[Curve]> curves;
-    out property <length> plot-w: 560px;
-    out property <length> plot-h: 260px;
-
-    /* ---- saved ranges, hand-type help ---- */
-    in-out property <bool> ranges-open;
-    in property <int> ranges-player;
-    in property <string> ranges-current;
-    in property <[RangeItem]> ranges;
-    in-out property <bool> types-open;
-    in property <[TypeHelp]> types-hole;
-    in property <[TypeHelp]> types-board;
-
+    out property <float> plot-w: 560;
+    out property <float> plot-h: 260;
     in-out property <int> pct-q: 30;
     in property <string> pct-street: "preflop";
     in property <[int]> pct-hand;
@@ -197,44 +185,77 @@ export global Data {
     in property <string> eq-err;
     in property <bool> board-ok: true;
 
-    /* ---- animation overlays ---- */
+    /* ---- ranges ---- */
+    in property <int> rg-street;         // 0 before the flop, 1 flop, 2 turn, 3 river
+    in property <int> rg-streets: 1;     // how many of them are open
+    in property <[RangeCell]> rg-cells;
+    in property <string> rg-caption;
+    in property <string> rg-text;        // the range, as text
+    in property <string> rg-err;
+    in property <string> rg-foot;        // "105,368 combos, 9.7% of hands"
+    in property <bool> rg-busy;
+    in property <int> rg-pre-lo;
+    in property <int> rg-pre-hi: 100;
+    in property <bool> rg-pre-own;       // painted, or no band the buttons offer
+    in property <string> rg-pre-combos;
+    in property <string> rg-start;
+    in property <int> rg-board-street;   // the street the second panel is about
+    in property <int> rg-lo;
+    in property <int> rg-hi: 100;
+    in property <bool> rg-own;
+    in property <string> rg-made;
+    in property <string> rg-combos;
+    in property <[TypeBar]> rg-bars;
+    in property <[Sample]> rg-samples;
+    in property <[RangeItem]> ranges;    // the saved ones
+    in-out property <bool> ranges-open;
+    in property <int> ranges-player;
+    in property <string> ranges-current;
+    in-out property <bool> types-open;
+    in property <[TypeHelp]> types-hole;
+    in property <[TypeHelp]> types-board;
+
+    /* ---- card flights ---- */
     in property <[Flight]> flights;
-    in property <bool> ring-on;
-    in property <length> ring-x;
-    in property <length> ring-y;
-    in property <length> ring-w;
-    in property <length> ring-h;
-    in property <bool> ring-anim;
-    in property <length> clip-x;
-    in property <length> clip-y;
-    in property <length> clip-w;
-    in property <length> clip-h;
     in property <[Toast]> toasts;
 
-    /* ---- equity trainer ---- */
+    /* ---- trainers ---- */
+    in property <int> focus-guess;       // bump to focus the guess field
+    in property <int> q-num;
+    in property <[SheetCell]> t-cells;   // where the equity goes on the next card
+    in property <bool> t-map;
+    in property <string> t-now;
+    in property <string> t-caption;
+    in property <string> t-title;
+
+    /* guess equity */
+    in-out property <int> q-street-sel: 2;   // 0 mixed, 1 before the flop, 2 flop, 3 turn
     in-out property <bool> q-dbl;
-    in property <int> focus-guess;      // bump to focus the guess field
-    in-out property <int> q-opp-sel;    // 0 mixed
-    in property <int> q-num: 0;
+    in-out property <int> q-opp-sel;     // 0 mixed
+    in-out property <int> q-range-sel;   // opponents hold: any, top 50%, and go on
     in property <[int]> q-hero;
-    in property <[int]> q-flop;
-    in property <[int]> q-flop2;
-    in property <int> q-nopp;
+    in property <[int]> q-board;
+    in property <[int]> q-board2;
+    in property <string> q-hero-name;
+    in property <string> q-where;        // "Flop, three players"
+    in property <[string]> q-opps;       // what each opponent may hold
+    in property <[string]> q-opp-eq;     // and has, once answered
     in property <bool> q-answered;
     in property <float> q-guess;
     in property <bool> q-ready;
     in property <float> q-eq;
     in property <string> q-grade;
-    in property <int> q-grade-kind;     // 0 good, 1 mid, 2 bad
-    in property <string> q-err-text;
-    in property <string> q-sub;
+    in property <int> q-grade-kind;      // 0 good, 1 close, 2 bad
+    in property <string> q-verdict;
+    in property <string> q-why;
     in property <string> q-warn;
-    in property <string> q-stat-n;
-    in property <string> q-stat-avg;
-    in property <string> q-stat-best;
+    in property <string> q-err-text;
+    in property <[StatRow]> q-stats;
+    in property <string> q-all-time;
+    in property <[TypeRow]> q-types;     // what everyone makes by the river
 
-    /* ---- stack-off trainer ---- */
-    in-out property <int> s-spr-sel;    // 0 mixed
+    /* stack off or fold */
+    in-out property <int> s-spr-sel;     // 0 mixed
     in-out property <int> s-opp-sel;
     in-out property <float> s-margin: 5;
     in-out property <int> s-pre-sel: 2;  // hands played preflop: any, top 70, 50, 30%
@@ -243,13 +264,17 @@ export global Data {
     in property <string> s-err;
     in property <[int]> s-hand;
     in property <[int]> s-board;
-    in property <string> s-desc;
-    in property <int> s-choice: -1;     // -1 none, 0 fold, 1 stack off
+    in property <string> s-hero-name;
+    in property <string> s-where;
+    in property <string> s-opp;
+    in property <int> s-nopp: 1;
+    in property <int> s-choice: -1;      // -1 none, 0 fold, 1 stack off
     in property <bool> s-correct;
     in property <bool> s-good;
     in property <float> s-equity;
     in property <float> s-needed;
     in property <string> s-sub;
+    in property <string> s-stat-n;
     in property <string> s-stat-pct;
     in property <string> s-stat-streak;
     in property <string> s-stat-best;
@@ -259,26 +284,10 @@ export global Data {
     callback focus-slot(int, int, int);
     callback clear-slot(int, int, int);
     callback slot-geometry(int, int, int, length, length, length, length);
-    callback deck-geometry(length, length);
-    callback viewport-geometry(length, length, length, length);
+    callback deck-geometry(length, length, length, length);   // x, y, step across and down
     callback key(string, bool, bool) -> bool;   // text, ctrl, shift -> handled
+    callback go(int);                           // to a view
     callback set-mode(int, int);
-    callback set-range(int, int, int);
-    callback set-filter(int, int, int, int);    // row, street (0 preflop), lo, hi
-    callback set-start(int, string);
-    callback set-made(int, string);
-    callback toggle-term(int, bool, string);    // row, on the board?, term
-    pure callback has-term(string, string) -> bool;
-    callback done-typing();
-    callback open-ranges(int);
-    callback use-range(int);
-    callback delete-range(int);
-    callback save-range(string);
-    callback analyse(int);                      // open the analysis window on a tab
-    callback analysis-player(int);
-    callback gfx-changed(int);
-    callback restart();
-    callback toggle-filters(int);
     callback remove-player(int);
     callback clear-player(int);
     callback add-player();
@@ -291,20 +300,40 @@ export global Data {
     callback cancel();
     callback copy-results();
     callback settings-changed();
+    callback done-typing();
+    callback map-changed();                     // map-mode or tab
     callback pct-changed();
     callback find-eq();
-    callback deal-tool(int);           // 0 percentile hand, 1 equity hand
+    callback deal-tool(int);                    // 0 percentile hand, 1 equity hand
+
+    callback rg-show(int);                      // a street of the grid
+    callback rg-paint(int, int, bool);          // from a square to a square, in or out
+    callback rg-paint-all(bool);
+    callback rg-edit(string);                   // the range, typed
+    callback rg-band(int, int, int);            // 0 before the flop, 1 on this street; lo, hi
+    callback rg-toggle(bool, string);           // on the board?, term
+    pure callback has-term(string, string) -> bool;
+    callback rg-deal();                         // other sample hands
+    callback open-ranges();
+    callback use-range(int);
+    callback delete-range(int);
+    callback save-range(string);
+
+    callback gfx-changed(int);
+    callback restart();
     callback build-ranks-now();
     callback cancel-ranks();
     callback import-ranks();
     callback reveal(string);
-    callback view-changed(int);
-    callback toggle-deck();
+    callback open-solver();
+    callback find-solver();
 
     callback q-deal();
     callback q-submit(string);
     callback q-reset-stats();
+    callback q-open();                          // this hand in the calculator
     callback s-deal();
     callback s-answer(bool);
     callback s-reset-stats();
+    callback s-open();
 }

@@ -1,436 +1,443 @@
-// Trainers: equity estimation and flop stack-off decisions.
+// The trainer: guess your equity, or decide whether to put the stack in.
 
-import { Data, Theme, Motion, Ease } from "data.slint";
-import { Icon, IconKind } from "icons.slint";
-import { PlayingCard } from "cards.slint";
-import { Panel, Btn, IconBtn, Kbd, KeyFocus, Spinner, Segmented } from "widgets.slint";
-import { FadeIn } from "calculator.slint";
+import { Data, Theme, Motion, Ease, SheetCell } from "data.slint";
+import { PlayingCard, CardBack } from "cards.slint";
+import { Panel, Heading, Dim, Btn, Pills, Link, KeyFocus, Spinner, FadeIn } from "widgets.slint";
+import { CardSheet, TypeTable } from "sheets.slint";
 
-// a card that flips in after `delay`
-component DealtCard inherits Rectangle {
-    in property <int> card;
-    in property <duration> delay;
-    property <bool> on: false;
-    Timer { interval: 1ms; running: !root.on; triggered => { root.on = true; } }
-    width: 74px;
-    height: 104px;
-    PlayingCard {
-        card: root.card;
-        // a flip: squeeze horizontally about the centre, then open up
-        width: root.on ? root.width : 0px;
-        x: (root.width - self.width) / 2;
-        y: root.on ? 0px : -14px;
-        height: root.height;
-        opacity: root.on ? 1 : 0;
-        animate width, y { duration: Motion.med; easing: Ease.spring; delay: root.delay; }
-        animate opacity { duration: Motion.fast; delay: root.delay; }
-    }
-}
-
-component CardLine inherits VerticalLayout {
-    in property <string> label;
+// cards that turn up one after the other
+component Dealt inherits HorizontalLayout {
     in property <[int]> cards;
-    in property <duration> base;
-    spacing: 10px;
-    Text { text: root.label; color: #e8eee98c; font-size: 10.5px; font-weight: 600; letter-spacing: 1.2px; }
-    HorizontalLayout {
-        spacing: 8px;
-        for c[i] in root.cards: DealtCard { card: c; delay: root.base + i * 50ms; }
-    }
-}
-
-component Felt inherits Rectangle {
-    border-radius: 16px;
-    background: Theme.flat ? Theme.felt2 : @radial-gradient(circle, Theme.felt1 0%, Theme.felt2 55%, Theme.felt3 100%);
-    border-width: 1px;
-    border-color: #ffffff0d;
-    HorizontalLayout {
-        padding: 22px;
-        padding-left: 24px;
-        spacing: 40px;
-        alignment: start;
-        @children
-    }
-}
-
-component Stat inherits VerticalLayout {
-    in property <string> label;
-    in property <string> value;
-    padding-left: 12px;
-    padding-right: 12px;
-    Text { text: root.label; color: Theme.text3; font-size: 10px; font-weight: 600; letter-spacing: 1px; horizontal-alignment: right; }
-    Text { text: root.value; color: Theme.text; font-size: 15px; font-weight: 700; horizontal-alignment: right; }
-}
-
-// result bar with a marker; fill and marker animate in
-component RevealBar inherits Rectangle {
-    in property <float> fill;
-    in property <float> mark;
-    in property <string> mark-label;
-    in property <color> mark-color;
-    property <bool> on: false;
-    Timer { interval: 1ms; running: !root.on; triggered => { root.on = true; } }
-    height: 12px;
-    border-radius: 6px;
-    background: #ffffff0f;
-    Rectangle {
-        x: 0;
-        width: root.on ? root.width * clamp(root.fill, 0, 100) / 100 : 0px;
-        border-radius: 6px;
-        background: Theme.flat ? Theme.accent : @linear-gradient(90deg, #0d8f66 0%, Theme.accent 100%);
-        drop-shadow-blur: 14px;
-        drop-shadow-color: #34d39966;
-        animate width { duration: Motion.slow; easing: Ease.smooth; delay: 50ms; }
-    }
-    Rectangle {
-        x: root.on ? root.width * clamp(root.mark, 0, 100) / 100 - 1.5px : -1.5px;
-        y: -7px;
-        width: 3px;
-        height: root.height + 14px;
-        border-radius: 2px;
-        background: root.mark-color;
-        opacity: root.on ? 1 : 0;
-        animate x { duration: Motion.slow; easing: Ease.spring; delay: 250ms; }
-        animate opacity { duration: Motion.fast; delay: 250ms; }
-        Rectangle {
-            y: -28px;
-            x: (parent.width - self.width) / 2;
-            width: lbl.preferred-width + 16px;
-            height: 22px;
-            border-radius: 11px;
-            background: Theme.bg2;
-            border-width: 1px;
-            border-color: Theme.line2;
-            lbl := Text { text: root.mark-label; color: Theme.text; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+    in property <length> card-h: 46px;
+    in property <int> wait;
+    horizontal-stretch: 0;
+    max-width: self.min-width;
+    spacing: 0.12 * card-h;
+    alignment: start;
+    for c[i] in cards: slot := Rectangle {
+        property <bool> on: false;
+        Timer { interval: 1ms; running: !slot.on; triggered => { slot.on = true; } }
+        width: 1.25 * root.card-h;
+        height: root.card-h;
+        PlayingCard {
+            card: c;
+            width: slot.width;
+            height: slot.height;
+            opacity: slot.on ? 1 : 0;
+            animate opacity { duration: Motion.med; delay: Motion.reduced ? 0ms : (root.wait + i) * 45ms; }
         }
     }
 }
 
-// grade badge that pops in
-component Grade inherits Rectangle {
+component OppRow inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> what;
+    in property <string> eq;
+    in property <length> card-h: 38px;
+    height: card-h;
+    spacing: 16px;
+    HorizontalLayout {
+        spacing: 5px;
+        for i in 5: CardBack { width: 1.2 * root.card-h; height: root.card-h; }
+    }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Text { text: root.name; color: Theme.text; font-size: 15px; font-weight: 600; }
+        if root.card-h >= 34px: Dim { text: root.what; overflow: elide; }
+    }
+    if root.card-h < 34px: Dim { text: root.what; overflow: elide; }
+    Text { text: root.eq; color: Theme.text; font-size: 15px; vertical-alignment: center; }
+}
+
+component HandPanel inherits Panel {
+    in property <[string]> opps;
+    in property <[string]> opp-eq;
+    in property <[int]> board;
+    in property <[int]> board2;
+    in property <[int]> hero;
+    in property <string> hero-name;
+    in property <string> where;
+    in property <bool> low;              // little room: smaller cards
+    in property <string> lone: "Opponent";
+    property <length> opp-h: low && opps.length > 1 ? 22px : opps.length > 3 ? 26px : 38px;
+    spacing: low || opps.length > 3 ? 6px : 13px;
+    for o[i] in opps: OppRow {
+        card-h: root.opp-h;
+        name: root.opps.length == 1 ? root.lone : "Opponent " + (i + 1);
+        what: o;
+        eq: root.opp-eq.length > i ? root.opp-eq[i] : "";
+    }
+    HorizontalLayout {
+        spacing: 16px;
+        Dealt { cards: root.board; card-h: root.board2.length > 0 || root.low ? 50px : 62px; }
+        if root.board2.length > 0: Dealt { cards: root.board2; card-h: 50px; wait: 3; }
+        Text { text: root.where; color: Theme.text; font-size: 18px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
+    }
+    HorizontalLayout {
+        spacing: 16px;
+        Dealt { cards: root.hero; card-h: root.low ? 40px : 46px; wait: 4; }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text { text: "You"; color: Theme.text; font-size: 15px; font-weight: 600; }
+            Dim { text: root.hero-name; overflow: elide; }
+        }
+    }
+}
+
+// 0 to 100 with a mark on the truth and a disc on the guess
+component Scale inherits Rectangle {
+    in property <bool> answered;
+    in property <float> truth;
+    in property <float> band: 5;         // points either side that count as right
+    in property <float> guess: -1;
+    in property <string> guess-label;
+    in property <string> truth-label;
+    in property <bool> pick;             // a click guesses
+    callback picked(float);
+    property <length> pad: 14px;
+    property <length> w: self.width - 2 * pad;
+    height: 100px;
+    pure function at(v: float) -> length { return pad + w * clamp(v, 0, 100) / 100; }
+    Rectangle { x: root.pad; y: 12px; width: root.w; height: 14px; border-radius: 7px; background: Theme.page; }
+    if root.answered && root.band > 0: Rectangle {
+        x: root.at(root.truth - root.band);
+        width: root.at(root.truth + root.band) - self.x;
+        y: 12px;
+        height: 14px;
+        background: Theme.chosen;
+    }
+    for v in 11: Dim { x: root.at(v * 10) - 20px; width: 40px; y: 38px; text: v * 10; horizontal-alignment: center; }
+    if root.answered: Rectangle { x: root.at(root.truth) - 2px; y: 0px; width: 4px; height: 38px; border-radius: 2px; background: Theme.accent; }
+    if root.guess >= 0: Rectangle { x: root.at(root.guess) - 14px; y: 5px; width: 28px; height: 28px; border-radius: 14px; background: Theme.sheet; }
+    // the two numbers stand on the sides they are on
+    if root.guess >= 0 && root.answered: VerticalLayout {
+        property <bool> left: root.guess <= root.truth;
+        x: clamp(left ? min(root.at(root.guess), root.at(root.truth) - 34px) - 100px : max(root.at(root.guess), root.at(root.truth) + 34px) - 20px, 0px, root.width - 120px);
+        y: 56px;
+        width: 120px;
+        height: 44px;
+        alignment: start;
+        Text { text: root.guess-label; color: Theme.text; font-size: 22px; font-weight: 700; horizontal-alignment: left ? right : TextHorizontalAlignment.left; }
+        Dim { text: "Your guess"; horizontal-alignment: left ? right : TextHorizontalAlignment.left; }
+    }
+    if root.answered: VerticalLayout {
+        property <bool> left: root.guess >= 0 && root.guess > root.truth;
+        x: clamp(left ? root.at(root.truth) - 120px : root.at(root.truth), 0px, root.width - 120px);
+        y: 56px;
+        width: 120px;
+        height: 44px;
+        alignment: start;
+        Text { text: root.truth-label; color: Theme.accent; font-size: 22px; font-weight: 700; horizontal-alignment: left ? right : TextHorizontalAlignment.left; }
+        Text { text: "Your equity"; color: Theme.accent; font-size: 13px; horizontal-alignment: left ? right : TextHorizontalAlignment.left; }
+    }
+    // a shortcut for the mouse; the box beside it takes any number
+    if root.pick: pick-ta := TouchArea {
+        y: 0;
+        height: 40px;
+        mouse-cursor: pointer;
+        clicked => { root.picked(clamp(round((self.mouse-x - root.pad) / root.w * 100), 0, 100)); }
+    }
+}
+
+component Verdict inherits HorizontalLayout {
+    in property <string> word;
+    in property <int> kind;
     in property <string> text;
-    in property <string> sub;
-    in property <int> kind;   // 0 good, 1 mid, 2 bad
-    property <bool> on: false;
-    Timer { interval: 1ms; running: !root.on; triggered => { root.on = true; } }
-    property <color> c: kind == 0 ? Theme.accent : kind == 1 ? Theme.warn : Theme.danger;
-    border-radius: 14px;
-    background: c.transparentize(88%);
-    transform-scale: on ? 1 : 0.5;
-    opacity: on ? 1 : 0;
-    animate transform-scale { duration: Motion.med; easing: Ease.spring; delay: 320ms; }
-    animate opacity { duration: Motion.fast; delay: 320ms; }
-    VerticalLayout {
-        padding: 10px;
-        padding-left: 16px;
-        padding-right: 16px;
-        Text { text: root.text; color: root.c; font-size: 18px; font-weight: 700; }
-        Text { text: root.sub; color: Theme.text3; font-size: 11px; font-weight: 600; letter-spacing: 0.4px; }
+    spacing: 12px;
+    height: 26px;
+    Text { accessible-live-region: polite; text: root.word; color: root.kind == 0 ? Theme.good : root.kind == 1 ? Theme.accent : Theme.bad; font-size: 18px; font-weight: 700; vertical-alignment: center; }
+    Text { text: root.text; color: Theme.text; font-size: 15px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
+}
+
+component TopRow inherits HorizontalLayout {
+    in property <int> which;
+    in property <int> n;
+    in property <string> keys;
+    height: 34px;
+    spacing: 14px;
+    Pills { label: "Trainer"; labels: ["Guess equity", "Stack off?"]; current: root.which; selected(i) => { Data.go(1 + i); } }
+    Dim { text: "Hand " + root.n; }
+    Dim { text: root.keys; horizontal-stretch: 1; min-width: 0px; horizontal-alignment: right; overflow: elide; }
+    Btn { text: "Finish (Esc)"; label: "Finish, back to the calculator"; clicked => { Data.go(0); } }
+}
+
+component Option inherits HorizontalLayout {
+    in property <string> name;
+    in property <[string]> labels;
+    in property <int> current;
+    in property <string> label: name;
+    callback selected(int);
+    spacing: 8px;
+    alignment: start;
+    Dim { text: root.name; }
+    Pills { small: true; label: root.label; labels: root.labels; current: root.current; selected(i) => { root.selected(i); } }
+}
+
+// the right side: what the next card does to your equity
+component NextPanel inherits Panel {
+    in property <bool> answered;
+    in property <bool> table;            // hand types instead of the cards
+    HorizontalLayout {
+        Heading { text: Data.t-title; horizontal-stretch: 1; }
+        if root.answered: Dim { text: Data.t-now; }
+    }
+    if root.table && root.answered: TypeTable {
+        rows: Data.q-types;
+        heads: ["You", "Opponents"];
+        row-h: 36px;
+    }
+    if root.table && root.answered: Rectangle { vertical-stretch: 1; }
+    if !root.table || !root.answered: CardSheet {
+        vertical-stretch: 1;
+        cells: Data.t-cells;
+        bars: root.answered && Data.t-map;
+    }
+    Dim { height: 18px; text: root.answered ? Data.t-caption : "The numbers come once you have answered."; overflow: elide; }
+}
+
+component StatHead inherits HorizontalLayout {
+    in property <[string]> heads;
+    in property <bool> strong;
+    in property <bool> head;
+    height: 25px;
+    for h[i] in heads: Text {
+        text: h;
+        color: root.head ? Theme.dim : Theme.text;
+        font-size: root.head ? 13px : 14px;
+        font-weight: root.strong ? 600 : 400;
+        horizontal-alignment: i == 0 ? left : right;
+        vertical-alignment: center;
+        horizontal-stretch: i == 0 ? 2 : 1;
+        min-width: 0px;
+        preferred-width: 0px;
     }
 }
 
-component BigNumber inherits VerticalLayout {
-    in property <float> value;
-    in property <string> caption;
-    property <float> shown: 0;
-    property <bool> on: false;
-    Timer { interval: 1ms; running: !root.on; triggered => { root.on = true; root.shown = root.value; } }
-    changed value => { if (root.on) { root.shown = root.value; } }
-    animate shown { duration: Motion.slow; easing: Ease.smooth; }
-    Text { text: root.shown.to-fixed(1) + "%"; color: Theme.text; font-size: 36px; font-weight: 700; letter-spacing: -1.4px; }
-    Text { text: root.caption; color: Theme.text3; font-size: 11px; font-weight: 600; letter-spacing: 0.4px; }
-}
-
-component Stage inherits Rectangle {
-    in property <int> qn;
-    border-radius: 20px;
-    background: Theme.flat ? #121a17 : @linear-gradient(180deg, Theme.surface2 0%, Theme.surface 100%);
-    border-width: 1px;
-    border-color: Theme.line;
-    drop-shadow-blur: 30px;
-    drop-shadow-offset-y: 14px;
-    drop-shadow-color: #00000070;
-    VerticalLayout {
-        padding: 24px;
-        padding-left: 26px;
-        padding-right: 26px;
-        spacing: 18px;
-        @children
-    }
+// the answer, and where to go from it
+component AnswerRow inherits HorizontalLayout {
+    in property <string> word;
+    in property <int> kind;
+    in property <string> text;
+    in property <bool> narrow;
+    callback next();
+    callback open();
+    height: 38px;
+    spacing: 10px;
+    Verdict { word: root.word; kind: root.kind; text: root.text; horizontal-stretch: 1; }
+    VerticalLayout { alignment: center; Btn { text: root.narrow ? "Calculator" : "Open in calculator"; label: "Open in calculator"; clicked => { root.open(); } } }
+    VerticalLayout { alignment: center; Btn { main: true; text: root.narrow ? "Next (Space)" : "Next hand (Space)"; label: "Next hand"; clicked => { root.next(); } } }
 }
 
 export component EquityTrainerView inherits Rectangle {
-    VerticalLayout {
+    in property <bool> live;
+    property <bool> low: self.height < 700px;
+    property <length> left: (self.width - 12px) * 0.51;
+    property <bool> done: Data.q-answered && Data.q-ready;
+    TopRow { y: 0; which: 0; n: Data.q-num; keys: "0–9 type a guess · Enter check · Space next hand"; }
+    HorizontalLayout {
+        y: 42px;
+        height: 28px;
         spacing: 16px;
         alignment: start;
-        VerticalLayout {
-            Text { text: "Equity trainer"; color: Theme.text; font-size: 21px; font-weight: 700; letter-spacing: -0.4px; }
-            Text { text: "Estimate your flop equity against random hands"; color: Theme.text3; font-size: 13px; }
+        Option { name: "Street"; labels: ["Mixed", "Before the flop", "Flop", "Turn"]; current: Data.q-street-sel; selected(i) => { Data.q-street-sel = i; Data.settings-changed(); Data.q-deal(); } }
+        Option { name: "Opponents"; labels: ["Mixed", "1", "2", "3", "4", "5"]; current: Data.q-opp-sel; selected(i) => { Data.q-opp-sel = i; Data.settings-changed(); Data.q-deal(); } }
+        Option { name: "They hold"; labels: root.width > 1240px ? ["Any hand", "Top 50%", "Top 50%, then 40%"] : ["Any", "50%", "50%, 40%"]; current: Data.q-range-sel; selected(i) => { Data.q-range-sel = i; Data.settings-changed(); Data.q-deal(); } }
+        Option { name: "Boards"; labels: ["1", "2"]; current: Data.q-dbl ? 1 : 0; selected(i) => { Data.q-dbl = i == 1; Data.settings-changed(); Data.q-deal(); } }
+    }
+    VerticalLayout {
+        x: 0;
+        y: 78px;
+        width: root.left;
+        height: root.height - self.y;
+        spacing: 8px;
+        // a fresh panel per question so the cards deal in again
+        for q in [Data.q-num]: HandPanel {
+            opps: Data.q-opps;
+            opp-eq: root.done ? Data.q-opp-eq : [];
+            board: Data.q-board;
+            board2: Data.q-board2;
+            hero: Data.q-hero;
+            hero-name: Data.q-hero-name;
+            where: Data.q-where;
+            low: root.low;
         }
-        HorizontalLayout {
+        for q in [Data.q-num]: Panel {
             spacing: 10px;
-            Segmented {
-                width: 230px;
-                label: "Boards";
-                labels: ["Single board", "Double board"];
-                current: Data.q-dbl ? 1 : 0;
-                font-size: 12px;
-                selected(i) => { Data.q-dbl = i == 1; Data.q-deal(); }
-            }
-            Text { text: "Opponents"; color: Theme.text3; font-size: 12px; vertical-alignment: center; }
-            Segmented {
-                width: 230px;
-                label: "Opponents";
-                labels: ["Mixed", "1", "2", "3", "4", "5"];
-                current: Data.q-opp-sel;
-                font-size: 12px;
-                selected(i) => { Data.q-opp-sel = i; Data.q-deal(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            Stat { label: "ANSWERED"; value: Data.q-stat-n; }
-            Rectangle { width: 1px; background: Theme.line; }
-            Stat { label: "AVG ERROR"; value: Data.q-stat-avg; }
-            Rectangle { width: 1px; background: Theme.line; }
-            Stat { label: "BEST"; value: Data.q-stat-best; }
-            IconBtn { label: "Reset the score"; icon: IconKind.refresh; y: 6px; clicked => { Data.q-reset-stats(); } }
-        }
-        // a fresh stage per question so everything deals in again
-        for q in [Data.q-num]: Stage {
-            qn: q;
-            VerticalLayout {
-                spacing: 4px;
-                Text { text: "QUESTION " + q; color: Theme.accent; font-size: 11px; font-weight: 700; letter-spacing: 1.3px; }
-                Text { text: "What's your equity?"; color: Theme.text; font-size: 24px; font-weight: 700; letter-spacing: -0.7px; }
-                Text {
-                    text: "Your hand vs " + Data.q-nopp + " random opponent" + (Data.q-nopp == 1 ? "" : "s") + " on this flop" + (Data.q-dbl ? " — two boards, each pays half the pot." : ".");
-                    color: Theme.text2;
-                    font-size: 13px;
-                }
-            }
-            Felt {
-                CardLine { label: Data.q-dbl ? "FLOP A" : "FLOP"; cards: Data.q-flop; base: 50ms; }
-                if Data.q-dbl: CardLine { label: "FLOP B"; cards: Data.q-flop2; base: 200ms; }
-                CardLine { label: "YOUR HAND"; cards: Data.q-hero; base: Data.q-dbl ? 350ms : 220ms; }
-            }
-            HorizontalLayout {
+            if !Data.q-answered: HorizontalLayout {
+                height: 38px;
                 spacing: 12px;
-                alignment: start;
+                Heading { text: "How much of the pot is yours?"; font-size: 18px; horizontal-stretch: 1; }
                 Rectangle {
-                    width: 140px;
-                    height: 52px;
-                    border-radius: 14px;
+                    width: 96px;
+                    border-radius: 12px;
                     border-width: 1px;
-                    border-color: guess.has-focus ? Theme.accent : Theme.line2;
-                    background: #0000004d;
-                    animate border-color { duration: Motion.fast; }
+                    border-color: guess.has-focus ? Theme.accent : Theme.felt-line;
+                    background: Theme.raised;
                     HorizontalLayout {
                         padding-left: 14px;
-                        padding-right: 14px;
+                        padding-right: 12px;
                         guess := TextInput {
-                            text: "";
                             accessible-label: "Your equity estimate, in percent";
-                            enabled: !Data.q-answered;
                             input-type: decimal;
                             color: Theme.text;
-                            font-size: 26px;
-                            font-weight: 700;
+                            font-size: 20px;
+                            font-weight: 600;
                             vertical-alignment: center;
-                            selection-background-color: #34d39955;
-                            init => { self.focus(); }
+                            selection-background-color: Theme.felt-line;
+                            init => { if (root.live) { self.focus(); } }
                             property <int> tok: Data.focus-guess;
                             changed tok => { self.focus(); }
-                            accepted => { if (!Data.q-answered) { Data.q-submit(self.text); } else { Data.q-deal(); } }
+                            accepted => { Data.q-submit(self.text); }
+                            key-pressed(e) => { if (e.text == Key.Escape) { Data.go(0); return accept; } return reject; }
                         }
-                        Text { text: "%"; color: Theme.text3; font-size: 18px; font-weight: 700; vertical-alignment: center; }
+                        Text { text: "%"; color: Theme.dim; font-size: 16px; vertical-alignment: center; }
                     }
                 }
-                Btn {
-                    height: 52px;
-                    font-size: 14px;
-                    pad-x: 18px;
-                    variant: Data.q-answered ? 1 : 2;
-                    has-icon: Data.q-answered;
-                    icon: IconKind.arrow;
-                    text: Data.q-answered ? "Next hand" : "Lock in";
-                    hint: "Enter";
-                    clicked => { if (!Data.q-answered) { Data.q-submit(guess.text); } else { Data.q-deal(); } }
-                }
+                VerticalLayout { alignment: center; Btn { main: true; text: "Check (Enter)"; clicked => { Data.q-submit(guess.text); } } }
             }
-            if Data.q-warn != "": Text { text: Data.q-warn; color: Theme.warn; font-size: 12px; }
-            if Data.q-answered && !Data.q-ready: HorizontalLayout {
-                spacing: 10px;
-                if Data.q-err-text == "": Spinner { y: (parent.height - self.height) / 2; }
-                Text { text: Data.q-err-text != "" ? Data.q-err-text : "working out the answer…"; color: Theme.text3; font-size: 13px; }
+            if Data.q-answered: AnswerRow {
+                narrow: root.width < 1300px;
+                next => { Data.q-deal(); }
+                open => { Data.q-open(); }
+                word: root.done ? Data.q-grade : Data.q-err-text != "" ? "" : "Checking…";
+                kind: root.done ? Data.q-grade-kind : 1;
+                text: root.done ? Data.q-verdict : Data.q-err-text;
             }
-            if Data.q-answered && Data.q-ready: FadeIn {
-                VerticalLayout {
-                    spacing: 16px;
-                    padding-top: 24px;
-                    RevealBar {
-                        fill: Data.q-eq;
-                        mark: Data.q-guess;
-                        mark-label: "you · " + Data.q-guess.to-fixed(1);
-                        mark-color: Data.q-grade-kind == 0 ? Theme.accent : Data.q-grade-kind == 1 ? Theme.warn : Theme.danger;
-                    }
-                    HorizontalLayout {
-                        spacing: 22px;
-                        alignment: start;
-                        BigNumber { value: Data.q-eq; caption: "TRUE EQUITY"; }
-                        Grade { text: Data.q-grade; sub: abs(Data.q-guess - Data.q-eq).to-fixed(1) + "PP OFF"; kind: Data.q-grade-kind; }
-                    }
-                    Text { text: Data.q-sub; color: Theme.text2; font-size: 13px; wrap: word-wrap; }
-                }
+            Scale {
+                answered: root.done;
+                truth: Data.q-eq;
+                guess: Data.q-answered ? Data.q-guess : -1;
+                guess-label: Data.q-guess + "%";
+                truth-label: Data.q-eq.to-fixed(1) + "%";
+                pick: !Data.q-answered;
+                picked(v) => { Data.q-submit(v); }
             }
+            Text { height: root.low ? 20px : 38px; wrap: root.low ? no-wrap : word-wrap; text: Data.q-warn != "" ? Data.q-warn : root.done ? Data.q-why : ""; color: Data.q-warn != "" ? Theme.accent : Theme.text; font-size: 14px; overflow: elide; vertical-alignment: top; }
         }
+        Panel {
+            spacing: 1px;
+            HorizontalLayout {
+                Heading { text: "This session"; horizontal-stretch: 1; }
+                Dim { text: Data.q-all-time; overflow: elide; }
+                Link { text: "Start over"; label: "Reset the score"; clicked => { Data.q-reset-stats(); } }
+            }
+            StatHead { head: true; heads: ["", "Hands", "Right", "Average miss"]; }
+            for r in Data.q-stats: StatHead { visible: r.strong || !root.low; height: self.visible ? 25px : 0px; strong: r.strong; heads: [r.name, r.n, r.right, r.miss]; }
+            Rectangle { vertical-stretch: 1; }
+        }
+    }
+    NextPanel {
+        x: root.left + 12px;
+        y: 78px;
+        width: root.width - self.x;
+        height: root.height - self.y;
+        answered: root.done;
+        table: !Data.t-map;
     }
 }
 
 export component StackOffTrainerView inherits Rectangle {
-    VerticalLayout {
+    in property <bool> live;
+    property <length> left: (self.width - 12px) * 0.51;
+    property <bool> done: Data.s-choice >= 0;
+    property <bool> ok: !Data.s-loading && Data.s-err == "";
+    TopRow { y: 0; which: 1; n: Data.s-num; keys: "S stack off · F fold · Space next hand"; }
+    HorizontalLayout {
+        y: 42px;
+        height: 28px;
         spacing: 16px;
         alignment: start;
-        VerticalLayout {
-            Text { text: "Stack-off trainer"; color: Theme.text; font-size: 21px; font-weight: 700; letter-spacing: -0.4px; }
-            Text { text: "Shove or fold at a given SPR against MDF ranges"; color: Theme.text3; font-size: 13px; }
-        }
-        HorizontalLayout {
-            spacing: 10px;
-            Text { text: "SPR"; color: Theme.text3; font-size: 12px; vertical-alignment: center; }
-            Segmented {
-                width: 210px;
-                label: "Stack-to-pot ratio";
-                labels: ["Mixed", "3", "5", "7", "10"];
-                current: Data.s-spr-sel;
-                font-size: 12px;
-                selected(i) => { Data.s-spr-sel = i; Data.s-deal(); }
-            }
-            Text { text: "Opponents"; color: Theme.text3; font-size: 12px; vertical-alignment: center; }
-            Segmented {
-                width: 230px;
-                label: "Opponents";
-                labels: ["Mixed", "1", "2", "3", "4", "5"];
-                current: Data.s-opp-sel;
-                font-size: 12px;
-                selected(i) => { Data.s-opp-sel = i; Data.s-deal(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            Stat { label: "CORRECT"; value: Data.s-stat-pct; }
-            Rectangle { width: 1px; background: Theme.line; }
-            Stat { label: "STREAK"; value: Data.s-stat-streak; }
-            Rectangle { width: 1px; background: Theme.line; }
-            Stat { label: "BEST"; value: Data.s-stat-best; }
-            IconBtn { label: "Reset the score"; icon: IconKind.refresh; y: 6px; clicked => { Data.s-reset-stats(); } }
-        }
-        HorizontalLayout {
-            spacing: 10px;
-            Text { text: "Hands played preflop"; color: Theme.text3; font-size: 12px; vertical-alignment: center; }
-            Segmented {
-                width: 300px;
-                label: "Hands everyone plays preflop";
-                labels: ["Any", "Top 70%", "Top 50%", "Top 30%"];
-                current: Data.s-pre-sel;
-                font-size: 12px;
-                selected(i) => { Data.s-pre-sel = i; Data.settings-changed(); Data.s-deal(); }
-            }
-            if Data.s-pre-sel > 0 && !Data.ranks-loaded: Text { text: "needs the rank table (Settings); using any hand"; color: Theme.warn; font-size: 12px; vertical-alignment: center; }
-            Text { text: "Difficulty"; color: Theme.text3; font-size: 12px; vertical-alignment: center; }
-            Rectangle {
-                width: 100px;
-                // smaller margin = harder: drag right to make it harder
-                accessible-role: slider;
-                accessible-label: "How close the decisions are, in points";
-                accessible-value: Data.s-margin;
-                accessible-value-minimum: 1;
-                accessible-value-maximum: 15;
-                accessible-value-step: 0.5;
-                function nudge(by: float) { Data.s-margin = clamp(Data.s-margin + by, 1, 15); }
-                accessible-action-increment => { self.nudge(0.5); }
-                accessible-action-decrement => { self.nudge(-0.5); }
-                Rectangle { y: (parent.height - 4px) / 2; height: 4px; border-radius: 2px; background: #ffffff1a; }
-                Rectangle {
-                    x: 0;
-                    y: (parent.height - 4px) / 2;
-                    height: 4px;
-                    border-radius: 2px;
-                    width: parent.width * (15 - Data.s-margin) / 14;
-                    background: Theme.accent;
-                }
-                Rectangle {
-                    x: parent.width * (15 - Data.s-margin) / 14 - 7px;
-                    y: (parent.height - 14px) / 2;
-                    width: 14px;
-                    height: 14px;
-                    border-radius: 7px;
-                    background: white;
-                    border-width: 2px;
-                    border-color: Theme.accent;
-                }
-                KeyFocus { steps: true; step(d) => { parent.nudge(-d * 0.5); } }
-                TouchArea {
-                    mouse-cursor: pointer;
-                    function set(x: length) { Data.s-margin = round(clamp(15 - x / parent.width * 14, 1, 15) * 2) / 2; }
-                    pointer-event(e) => { if (e.kind == PointerEventKind.down) { self.set(self.mouse-x); } }
-                    moved => { if (self.pressed) { self.set(self.mouse-x); } }
+        Option { name: "Stack to pot"; labels: ["Mixed", "3", "5", "7", "10"]; current: Data.s-spr-sel; selected(i) => { Data.s-spr-sel = i; Data.s-deal(); } }
+        Option { name: "Opponents"; labels: ["Mixed", "1", "2", "3", "4", "5"]; current: Data.s-opp-sel; selected(i) => { Data.s-opp-sel = i; Data.s-deal(); } }
+        Option { name: "Played"; label: "Hands everyone plays before the flop"; labels: ["All", "70%", "50%", "30%"]; current: Data.s-pre-sel; selected(i) => { Data.s-pre-sel = i; Data.settings-changed(); Data.s-deal(); } }
+        Option { name: "How close"; label: "How close the decisions are"; labels: ["10 points", "5", "2"]; current: Data.s-margin > 7 ? 0 : Data.s-margin > 3 ? 1 : 2; selected(i) => { Data.s-margin = i == 0 ? 10 : i == 1 ? 5 : 2; Data.settings-changed(); Data.s-deal(); } }
+    }
+    VerticalLayout {
+        x: 0;
+        y: 78px;
+        width: root.left;
+        height: root.height - self.y;
+        spacing: 8px;
+        for q in [Data.s-num]: Rectangle {
+            vertical-stretch: 0;
+            min-height: 195px;
+            if root.ok: VerticalLayout {
+                HandPanel {
+                    // one line speaks for all opponents: they play alike
+                    opps: [Data.s-opp];
+                    board: Data.s-board;
+                    board2: [];
+                    hero: Data.s-hand;
+                    hero-name: Data.s-hero-name;
+                    lone: Data.s-nopp == 1 ? "Opponent" : Data.s-nopp + " opponents";
+                    where: Data.s-where;
                 }
             }
-            Text { text: "±" + Data.s-margin + "pp"; color: Theme.text2; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 46px; }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        for q in [Data.s-num]: Stage {
-            qn: q;
-            VerticalLayout {
-                spacing: 4px;
-                Text { text: "QUESTION " + q; color: Theme.accent; font-size: 11px; font-weight: 700; letter-spacing: 1.3px; }
-                Text { text: "Stack off or fold?"; color: Theme.text; font-size: 24px; font-weight: 700; letter-spacing: -0.7px; }
-                Text { text: Data.s-desc; color: Theme.text2; font-size: 13px; wrap: word-wrap; }
-            }
-            if Data.s-err != "": Text { text: Data.s-err; color: Theme.danger; font-size: 13px; }
-            if Data.s-loading && Data.s-err == "": HorizontalLayout {
-                height: 170px;
-                alignment: center;
-                spacing: 10px;
-                Spinner { size: 18px; y: (parent.height - self.height) / 2; }
-                Text { text: "Dealing a hand near the stack-off point…"; color: Theme.text3; font-size: 13px; vertical-alignment: center; }
-            }
-            if !Data.s-loading && Data.s-err == "": Felt {
-                CardLine { label: "FLOP"; cards: Data.s-board; base: 50ms; }
-                CardLine { label: "YOUR HAND"; cards: Data.s-hand; base: 220ms; }
-            }
-            if !Data.s-loading && Data.s-err == "" && Data.s-choice < 0: FadeIn {
+            if !root.ok: Panel {
                 HorizontalLayout {
-                    spacing: 12px;
-                    alignment: start;
-                    Btn { height: 44px; font-size: 14px; pad-x: 18px; variant: 2; text: "Stack off"; hint: "S"; clicked => { Data.s-answer(true); } }
-                    Btn { height: 44px; font-size: 14px; pad-x: 18px; variant: 1; text: "Fold"; hint: "F"; clicked => { Data.s-answer(false); } }
-                }
-            }
-            if Data.s-choice >= 0: FadeIn {
-                VerticalLayout {
-                    spacing: 16px;
-                    HorizontalLayout {
-                        spacing: 22px;
-                        alignment: start;
-                        Grade {
-                            text: Data.s-correct ? "Correct" : "Wrong";
-                            sub: (Data.s-good ? "STACK OFF" : "FOLD") + " WAS RIGHT";
-                            kind: Data.s-correct ? 0 : 2;
-                        }
-                        BigNumber { value: Data.s-equity; caption: "YOUR EQUITY"; }
-                    }
-                    Rectangle { height: 20px; }
-                    RevealBar {
-                        fill: Data.s-equity;
-                        mark: Data.s-needed;
-                        mark-label: "need " + Data.s-needed.to-fixed(1);
-                        mark-color: Theme.gold;
-                    }
-                    Text { text: Data.s-sub; color: Theme.text2; font-size: 13px; wrap: word-wrap; }
-                    HorizontalLayout {
-                        alignment: start;
-                        Btn { height: 44px; font-size: 14px; pad-x: 18px; variant: 1; has-icon: true; icon: IconKind.arrow; text: "Next hand"; hint: "Enter"; clicked => { Data.s-deal(); } }
-                    }
+                    alignment: center;
+                    spacing: 10px;
+                    if Data.s-err == "": VerticalLayout { alignment: center; Spinner { } }
+                    Text { text: Data.s-err != "" ? Data.s-err : "Dealing a close one…"; color: Data.s-err != "" ? Theme.bad : Theme.dim; font-size: 14px; vertical-alignment: center; }
                 }
             }
         }
+        Panel {
+            spacing: 10px;
+            if !root.done: HorizontalLayout {
+                height: 38px;
+                spacing: 10px;
+                Heading { text: "Put the stack in, or fold?"; font-size: 18px; horizontal-stretch: 1; }
+                VerticalLayout { alignment: center; Btn { main: true; text: "Stack off (S)"; label: "Stack off"; enabled: root.ok; clicked => { Data.s-answer(true); } } }
+                VerticalLayout { alignment: center; Btn { text: "Fold (F)"; label: "Fold"; enabled: root.ok; clicked => { Data.s-answer(false); } } }
+            }
+            if root.done: AnswerRow {
+                narrow: root.width < 1300px;
+                next => { Data.s-deal(); }
+                open => { Data.s-open(); }
+                word: Data.s-correct ? "Right" : "Wrong";
+                kind: Data.s-correct ? 0 : 2;
+                text: Data.s-good ? "This hand goes in." : "This hand folds.";
+            }
+            if root.done: Rectangle {
+                height: 100px;
+                property <length> w: self.width - 28px;
+                Rectangle { x: 14px; y: 12px; width: parent.w; height: 14px; border-radius: 7px; background: Theme.page; }
+                Rectangle { x: 14px; y: 12px; width: parent.w * clamp(Data.s-equity, 0, 100) / 100; height: 14px; border-radius: 7px; background: Theme.chosen; }
+                Rectangle { x: 14px + parent.w * clamp(Data.s-equity, 0, 100) / 100 - 2px; y: 0; width: 4px; height: 38px; border-radius: 2px; background: Theme.accent; }
+                Rectangle { x: 14px + parent.w * clamp(Data.s-needed, 0, 100) / 100 - 2px; y: 0; width: 4px; height: 38px; border-radius: 2px; background: Theme.text; }
+                for v in 11: Dim { x: 14px + parent.w * v / 10 - 20px; width: 40px; y: 38px; text: v * 10; horizontal-alignment: center; }
+                HorizontalLayout {
+                    x: 14px;
+                    y: 60px;
+                    height: 40px;
+                    spacing: 28px;
+                    alignment: start;
+                    VerticalLayout { Text { text: Data.s-equity.to-fixed(1) + "%"; color: Theme.accent; font-size: 22px; font-weight: 700; } Text { text: "Your equity"; color: Theme.accent; font-size: 13px; } }
+                    VerticalLayout { Text { text: Data.s-needed.to-fixed(1) + "%"; color: Theme.text; font-size: 22px; font-weight: 700; } Dim { text: "Needed"; } }
+                }
+            }
+            if root.done: Text { height: 38px; text: Data.s-sub; color: Theme.text; font-size: 14px; wrap: word-wrap; overflow: elide; vertical-alignment: top; }
+        }
+        Panel {
+            spacing: 1px;
+            HorizontalLayout {
+                Heading { text: "Your score"; horizontal-stretch: 1; }
+                Link { text: "Start over"; label: "Reset the score"; clicked => { Data.s-reset-stats(); } }
+            }
+            StatHead { head: true; heads: ["Hands", "Right", "In a row", "Best run"]; }
+            StatHead { heads: [Data.s-stat-n, Data.s-stat-pct, Data.s-stat-streak, Data.s-stat-best]; }
+            if Data.s-pre-sel > 0 && !Data.ranks-loaded: Dim { text: "Choosing the hands played needs the rank table (Settings); until then they play all."; wrap: word-wrap; }
+            Rectangle { vertical-stretch: 1; }
+        }
+    }
+    NextPanel {
+        x: root.left + 12px;
+        y: 78px;
+        width: root.width - self.x;
+        height: root.height - self.y;
+        answered: root.done;
     }
 }

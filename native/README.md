@@ -5,64 +5,72 @@ The PLO5 engine (`../engine`) with an interface written in
 engine, no installer. This is the app that gets new features; `../desktop`
 is an older version of it.
 
+It is made to sit next to Poker Solver: the same colours, typeface, table
+and sheets of cards, and a button at the top that opens it.
+
 ## Using it
 
-Click the deck or type cards (`A` then `h` = A♥), paste a hand with Ctrl+V,
-right-click or Backspace to remove a card, Enter to calculate, Esc to
-cancel, Ctrl+1…4 to switch views. Everything can also be reached with Tab
-and the arrow keys, and is labelled for screen readers.
+Three screens and the settings, on Ctrl+1 to 4. Everything can be reached
+with Tab and the arrow keys, and is labelled for screen readers.
+
+### Calculator
+
+Click a card on the sheet, or type it (`A` then `h` = A♥), to deal it to the
+marked place; Ctrl+V pastes a hand; right-click or Backspace takes a card
+back. Enter calculates, Esc stops; with **Auto** on it calculates by itself.
+Click a player at the table to choose who holds what: a hand, a range or any
+hand. **+** adds a player, up to six.
+
+With a flop or a turn out, the sheet then shows a player's equity after each
+card that can come: **Equity**, or **Change** from now. **Every river** shows
+it for both cards to come, by rank. Below it, the cards are grouped by what
+they do.
+
+The tabs show the hands everyone ends up with, how equity is spread over
+each player's hands (**Equity graph**), the dead cards, and hands at a given
+strength or equity (**Find a hand**).
 
 ### Ranges
 
-Set a player to **Range** and pick a band of hands by strength: with cards
-on the board, by strength on that board. Under **Filters** the range is
-narrowed further:
+The grid holds all hands of a street in a hundred squares, by strength, 100
+the best. Paint squares in or out with the mouse, or use the buttons:
 
-- **Preflop**: only hands from this band before the flop. A villain who
-  plays the top 40% does not have the rest, whatever the flop.
-- **Hands**: types of starting hand, such as `AA:ds, rundown`.
-- **Flop**, **Turn**: the part of the range that went on at each street
-  (single board, once the next card is out).
-- **Now**: types of hand on this board, such as `set, nfd:wrap`.
+- **Before the flop**: only hands from the top so many percent, and only
+  some types of them. A villain who plays the top 40% does not have the
+  rest, whatever the flop.
+- **On this flop** (turn, river): what they make there, and which part goes
+  on. Each street keeps its own part when the next card comes.
 
-`,` means or, `:` means and, `!` means not, and parentheses group. **Hand
-types…** lists them all. The number of hands left is shown next to the
-player. The folder button saves a range under a name, or loads one.
+The bars count the hands of each type, and six hands are dealt from the
+range as examples. The box below the grid shows the range as text, and takes
+one: `[60-100;AA:ds]70-100{set, nfd:wrap}` is the top 40% before the flop
+that are double-suited aces, of those the best 30% on this board, of those
+a set or a wrap with the nut flush draw. `,` means or, `:` means and, `!`
+means not, and parentheses group. **Hand types** lists them all. **Save
+range** keeps a range under a name.
 
-### Analysis
+### Trainer
 
-- **Hand types**: what each player ends up with, and how often.
-- **Next card**: your equity after each card that can come, on a flop or a
-  turn. Blue cards help, red ones hurt.
-- **Equity graph**: each player's hands from best to worst by their equity
-  against the others, so you can see whether a range is all middling hands
-  or a mix of strong and weak ones.
+**Guess equity** asks how much of the pot is yours: choose the street, how
+many opponents, what they hold, and one board or two. **Stack off?** asks
+whether to get the money in on a flop. After the answer, the sheet shows
+where your equity goes on the next card, and **Open in calculator** takes
+the hand along.
 
-### Trainers
+### Poker Solver
 
-**Trainer** asks for your equity against random hands. **Stack-off** asks
-whether to get the money in on a flop; *Hands played preflop* sets which
-hands everyone would have seen that flop with.
+**Open Poker Solver** starts it. The app looks in its own folder and those
+around it, in a folder called `Poker Solver` or `poker-solver` on drives C, D
+and E, and in the usual places for programs. If it is somewhere else, it asks once; **Settings → Poker Solver** changes it.
 
 ## Animations
 
-Rebuilt natively rather than borrowed from a web library:
-
-- **Cards fly** between the deck and their slots (dealing, removing,
-  random boards, pasted and found hands) along a shallow arc with a little
-  overshoot, growing or shrinking to the slot size. Slots and the deck
-  report their window positions, and `src/anim.rs` drives the flight frame
-  by frame on an overlay layer.
-- **The selection ring glides** from slot to slot as you deal.
-- **Sliding pills** in every segmented control and the sidebar, springy
-  switches, chevrons that rotate.
-- **Numbers count** to new values; equity bars, hand-type bars and the
-  pot-share donut spring to their new sizes.
-- Players, panels, toasts and dialogs **fade and grow in**;
-  removed players fade out and collapse; the Calculate button rolls over
-  to Cancel with a live progress bar.
-- Trainer hands **deal in with a flip**, the answer bar fills and the
-  grade pops.
+- **Cards fly** between the sheet and their places along a shallow arc.
+  Places and the sheet report where they are, and `src/anim.rs` drives the
+  flight frame by frame on an overlay layer.
+- **Numbers count** to new values, and bars grow and shrink to theirs.
+- Screens, toasts and dialogs **fade in**; trainer hands are dealt one card
+  after the other; the Calculate button shows progress while it runs.
 
 Settings → Animations → Reduced turns the motion off (fades stay).
 
@@ -100,7 +108,7 @@ It is a regular Windows program:
 
 The window is drawn with the GPU (OpenGL 2 or later). Where there is none,
 as over Remote Desktop or in many virtual machines, it is drawn without the
-GPU, with plainer colours, no shadows and less smooth animation. If the GPU fails
+GPU: it looks the same, but animations are less smooth. If the GPU fails
 while the window opens, the app reopens without it and tries the GPU again
 at the next start; after two failures in a row it waits a week or for an
 update.
@@ -129,20 +137,26 @@ percentiles from where it belongs.
 ## Layout
 
 ```
-src/main.rs         app state <-> UI sync, engine calls, keyboard, trainers
-src/calc.rs         calculator state (dealing order, ranges, validation, request specs)
-src/analysis.rs     the analysis window: next-card map, equity graph
+src/main.rs         app state <-> UI sync, engine calls, keyboard
+src/calc.rs         calculator state (dealing order, validation, request specs)
+src/range.rs        a range: its part of each street, as text and in words
+src/rangeview.rs    the ranges screen: painting, counts, saved ranges
+src/analysis.rs     the sheet of next cards, every river, equity graph
+src/trainer.rs      the two trainers
 src/engine_host.rs  the engine on its own thread: queue, progress, cancel
-src/anim.rs         card flights between the deck and the slots
+src/anim.rs         card flights between the sheet and the table
 src/persist.rs      settings, last setup, trainer stats; file locations
 src/platform.rs     error dialogs, crash report, choice of renderer
 src/ui_tests.rs     every control on every screen: name, role, no mouse needed
 windows/            icon and application manifest embedded in the .exe (build.rs)
 ui/data.slint       data model, theme, motion settings
-ui/cards.slint      cards, slots, deck      ui/widgets.slint  controls
-ui/calculator.slint, trainer.slint, settings.slint, app.slint   the views
-ui/dialogs.slint    analysis, saved ranges, list of hand types
-ui/fonts/           Inter (SIL Open Font License, see Inter-LICENSE.txt)
+ui/app.slint        the window: top bar and screens
+ui/calculator.slint, ranges.slint, trainer.slint, settings.slint   the screens
+ui/felt.slint       the table and its seats
+ui/sheets.slint     the sheets: cards, rivers, range grid, table of hands
+ui/cards.slint      cards and places    ui/widgets.slint  controls
+ui/dialogs.slint    saved ranges, list of hand types
+ui/fonts/           Outfit (SIL Open Font License, see Outfit-OFL.txt)
 ```
 
 `cargo test -p plo5-native` runs the tests (without `--release`: the

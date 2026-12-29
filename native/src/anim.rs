@@ -37,10 +37,8 @@ pub enum End {
     Slot(SlotKey),
 }
 
-// must match Deck in cards.slint
-const CW: f32 = 36.0;
-const CH: f32 = 48.0;
-const GAP: f32 = 5.0;
+/// between the squares of the sheet; as in sheets.slint
+const GAP: f32 = 3.0;
 const DURATION: Duration = Duration::from_millis(430);
 
 struct Fl {
@@ -53,7 +51,8 @@ struct Fl {
 #[derive(Default)]
 pub struct Anim {
     pub slots: HashMap<SlotKey, Rect>,
-    pub deck: Option<(f32, f32)>,
+    /// the first square, and the steps across and down
+    pub deck: Option<(f32, f32, f32, f32)>,
     pub model: Rc<VecModel<Flight>>,
     flights: Vec<Fl>,
     hidden: Option<Rc<VecModel<bool>>>,
@@ -62,10 +61,13 @@ pub struct Anim {
 
 impl Anim {
     fn deck_cell(&self, card: u8) -> Option<Rect> {
-        let (x, y) = self.deck?;
+        let (x, y, dx, dy) = self.deck?;
         let col = 12 - (card / 4) as usize;
         let row = 3 - (card % 4) as usize;
-        Some(Rect { x: x + col as f32 * (CW + GAP), y: y + row as f32 * (CH + GAP), w: CW, h: CH })
+        // a card the shape of the others in the middle of the square
+        let (w, h) = (dx - GAP, dy - GAP);
+        let ch = h.min(w / 0.74);
+        Some(Rect { x: x + col as f32 * dx + (w - ch * 0.74) / 2.0, y: y + row as f32 * dy + (h - ch) / 2.0, w: ch * 0.74, h: ch })
     }
 
     fn rect(&self, card: u8, end: End) -> Option<Rect> {

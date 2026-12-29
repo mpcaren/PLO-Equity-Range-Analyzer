@@ -8,7 +8,7 @@ use std::rc::Rc;
 use i_slint_backend_testing::{AccessibleRole as Role, ElementHandle, ElementQuery};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
-use crate::{AppWindow, Curve, Data, NextCell, PlayerData, RangeItem, TypeHelp};
+use crate::{AppWindow, Curve, Data, PlayerData, Preset, RangeCell, RangeItem, RunCell, SheetCell, Total, TypeBar, TypeHelp};
 
 fn list<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(v))
@@ -19,19 +19,38 @@ fn window() -> AppWindow {
     i_slint_backend_testing::init_no_event_loop();
     let ui = AppWindow::new().unwrap();
     let d = ui.global::<Data>();
-    let player = |mode: i32| PlayerData { mode, cards: list(vec![-1; 5]), hi: 100, phi: 100, fhi: 100, thi: 100, filters_open: true, start_err: "?".into(), ..Default::default() };
+    let player = |mode: i32| PlayerData { mode, cards: list(vec![-1; 5]), name: "Any hand".into(), ..Default::default() };
     d.set_players(list(vec![player(0), player(1), player(2)]));
     d.set_nplayers(3);
     d.set_player_tabs(list(vec!["P1".into(), "P2".into(), "P3".into()]));
-    d.set_nboard(5);
-    d.set_ranked(true);
+    d.set_nboard(3);
+    d.set_sel_p(1);
+    d.set_sel_mode(1);
+    d.set_totals(list((1..=3).map(|n| Total { n, has: true, equity: 33.3, ..Default::default() }).collect()));
+    let cells = |_| list((0..52).map(|card| SheetCell { card, has: true, h: 0.5, num: "50".into(), ..Default::default() }).collect());
+    d.set_cells(cells(0));
+    d.set_t_cells(cells(1));
+    d.set_t_map(true);
+    d.set_run_cells(list((0..169).map(|i| RunCell { label: format!("{i}").into(), ..Default::default() }).collect()));
+    d.set_map_on(true);
+    d.set_map_rivers(true);
+    // both sliders of the ranges screen
+    d.set_rg_streets(2);
+    d.set_rg_street(1);
+    d.set_rg_board_street(1);
+    d.set_rg_pre_own(true);
+    d.set_rg_pre_hi(100);
+    d.set_rg_own(true);
+    d.set_rg_hi(100);
+    d.set_rg_cells(list((0..100).map(|i| RangeCell { label: format!("{}", 100 - i).into(), on: true, h: 1.0, pct: "100%".into() }).collect()));
+    d.set_rg_bars(list(vec![TypeBar { name: "Set".into(), ..Default::default() }]));
+    d.set_presets(list(["Fast", "Balanced", "Precise"].map(|n| Preset { name: n.into(), sub: "1M trials".into() }).to_vec()));
     d.set_can_calc(true);
     d.set_has_result(true);
     d.set_ranges(list(vec![
-        RangeItem { name: "Mine".into(), what: "AA".into(), example: false },
-        RangeItem { name: "Aces".into(), what: "AA".into(), example: true },
+        RangeItem { name: "Mine".into(), what: "AA".into(), example: false, current: false },
+        RangeItem { name: "Aces".into(), what: "AA".into(), example: true, current: false },
     ]));
-    d.set_next_cells(list((0..52).map(|card| NextCell { card, eq: 50.0, ..Default::default() }).collect()));
     d.set_curves(list(vec![Curve { who: "P1".into(), vals: list(vec![50.0; 101]), shares: list(vec!["0%".into(); 5]), ..Default::default() }]));
     d.set_types_hole(list(vec![TypeHelp { term: "AA".into(), meaning: "aces".into() }]));
     // tall enough that nothing is scrolled out of sight
@@ -43,18 +62,20 @@ fn window() -> AppWindow {
 /// every screen and dialog, one after the other
 fn each_screen(ui: &AppWindow, mut check: impl FnMut(&str)) {
     let d = ui.global::<Data>();
-    for (view, name) in ["calculator", "equity trainer", "stack-off trainer", "settings"].iter().enumerate() {
+    for (view, name) in ["calculator", "equity trainer", "stack-off trainer", "settings", "ranges"].iter().enumerate() {
         d.set_view(view as i32);
         i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(1));
         check(name);
     }
     d.set_view(0);
-    for tab in 0..3 {
-        d.set_an_tab(tab);
-        d.set_an_open(true);
-        check(&format!("analysis tab {tab}"));
+    for tab in 1..4 {
+        d.set_tab(tab);
+        check(&format!("tab {tab}"));
     }
-    d.set_an_open(false);
+    d.set_tab(0);
+    d.set_map_mode(2);
+    check("every river");
+    d.set_map_mode(0);
     d.set_ranges_open(true);
     check("saved ranges");
     d.set_ranges_open(false);
@@ -108,9 +129,9 @@ fn nothing_needs_the_mouse() {
         let knobs: Vec<_> = all.iter().filter(|e| e.accessible_role() == Some(Role::Slider)).map(rect).collect();
         for e in all.iter().filter(|e| e.type_name().as_deref() == Some("TouchArea")) {
             let t = rect(e);
-            // scroll bars, a highlight under the pointer, and Slint's own
+            // scroll bars, a shortcut beside a number box, and Slint's own
             // logo, which opens its web site
-            if e.id().is_some_and(|id| id.starts_with("ScrollBar::") || id == "RangesModal::row-ta") || about.contains(&t) {
+            if e.id().is_some_and(|id| id.starts_with("ScrollBar::") || id == "Scale::pick-ta") || about.contains(&t) {
                 continue;
             }
             let (w, h) = (t.2 - t.0, t.3 - t.1);
@@ -144,11 +165,13 @@ fn controls_work_without_a_mouse() {
     let n = note(&log);
     d.on_calculate(move || n("calculate".into()));
     let n = note(&log);
-    d.on_set_filter(move |row, k, lo, hi| n(format!("filter {row} {k} {lo} {hi}")));
+    d.on_rg_band(move |which, lo, hi| n(format!("band {which} {lo} {hi}")));
     let n = note(&log);
-    d.on_toggle_term(move |row, board, t| n(format!("term {row} {board} {t}")));
+    d.on_rg_toggle(move |board, t| n(format!("term {board} {t}")));
     let n = note(&log);
-    d.on_open_ranges(move |row| n(format!("ranges {row}")));
+    d.on_rg_paint(move |from, to, on| n(format!("paint {from} {to} {on}")));
+    let n = note(&log);
+    d.on_pick(move |card| n(format!("pick {card}")));
 
     let find = |label: &str| {
         ElementHandle::find_by_accessible_label(&ui, label).next().unwrap_or_else(|| {
@@ -157,8 +180,13 @@ fn controls_work_without_a_mouse() {
         })
     };
     find("Calculate").invoke_accessible_default_action();
-    find("Saved ranges for player 2").invoke_accessible_default_action();
-    find("Rundown").invoke_accessible_default_action();
+    let card = elements(&ui).into_iter().find(|e| e.accessible_label().is_some_and(|l| l.starts_with("Deal two of clubs"))).unwrap();
+    card.invoke_accessible_default_action();
+    d.set_view(4);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(1));
+    find("Rundowns").invoke_accessible_default_action();
+    let square = elements(&ui).into_iter().find(|e| e.accessible_label().is_some_and(|l| l.starts_with("Percent 100,"))).unwrap();
+    square.invoke_accessible_default_action();
     let knob = |label: &'static str| {
         ElementQuery::from_root(&ui)
             .match_accessible_role(Role::Slider)
@@ -166,8 +194,9 @@ fn controls_work_without_a_mouse() {
             .find_first()
             .unwrap()
     };
-    knob("Preflop filter, from percentile").invoke_accessible_increment_action();
-    knob("Preflop filter, to percentile").invoke_accessible_decrement_action();
-    let want = ["calculate", "ranges 1", "term 1 false rundown", "filter 1 0 1 100", "filter 1 0 0 99"];
+    knob("Before the flop, from percentile").invoke_accessible_increment_action();
+    knob("Before the flop, to percentile").invoke_accessible_decrement_action();
+    knob("On this flop, from percentile").invoke_accessible_increment_action();
+    let want = ["calculate", "pick 0", "term false rundown", "paint 0 0 false", "band 0 1 100", "band 0 0 99", "band 1 1 100"];
     assert_eq!(*log.borrow(), want);
 }

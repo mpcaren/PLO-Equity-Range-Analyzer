@@ -1,23 +1,21 @@
-// General widgets. Every control takes keyboard focus with Tab (but not on
-// click, so typing keeps going to the card deck) and tells screen readers
-// what it is: give icon-only controls a `label`.
+// General widgets, shaped like Poker Solver's. Every control takes keyboard
+// focus with Tab (but not on click, so typing keeps going to the cards) and
+// tells screen readers what it is: give icon-only controls a `label`.
 
-import { Theme, Motion, Ease, HtSeg, DonutSeg } from "data.slint";
+import { Theme, Motion, Ease } from "data.slint";
 import { Icon, IconKind } from "icons.slint";
 
 export component Panel inherits Rectangle {
-    in property <length> pad: 16px;
-    vertical-stretch: 0;
-    border-radius: 16px;
-    background: Theme.flat ? #121a17 : @linear-gradient(180deg, Theme.surface2 0%, Theme.surface 100%);
+    in property <length> spacing: 8px;
+    border-radius: 18px;
+    background: Theme.panel;
     border-width: 1px;
     border-color: Theme.line;
-    drop-shadow-blur: 30px;
-    drop-shadow-offset-y: 14px;
-    drop-shadow-color: #00000070;
     VerticalLayout {
-        padding: root.pad;
-        spacing: 12px;
+        padding: 14px;
+        padding-top: 11px;
+        padding-bottom: 12px;
+        spacing: root.spacing;
         @children
     }
 }
@@ -25,7 +23,8 @@ export component Panel inherits Rectangle {
 // Keyboard focus for a custom control, with a focus ring. Space or Enter
 // activates it; `step` gets -1 / +1 from the arrow keys.
 export component KeyFocus inherits FocusScope {
-    in property <length> ring-radius: 9px;
+    in property <length> ring-radius: 17px;
+    in property <color> ring: Theme.accent;
     callback activated();
     callback step(int);
     in property <bool> steps;
@@ -37,57 +36,32 @@ export component KeyFocus inherits FocusScope {
         return reject;
     }
     if root.has-focus: Rectangle {
-        x: -2px;
-        y: -2px;
-        width: root.width + 4px;
-        height: root.height + 4px;
-        border-radius: root.ring-radius + 2px;
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: root.ring-radius + 3px;
         border-width: 2px;
-        border-color: Theme.accent;
+        border-color: root.ring;
     }
 }
 
-export component SectionTitle inherits Text {
-    color: Theme.text2;
-    font-size: 11.5px;
+export component Heading inherits Text {
+    color: Theme.text;
+    font-size: 15px;
     font-weight: 600;
-    letter-spacing: 1px;
     vertical-alignment: center;
 }
 
 export component Dim inherits Text {
-    color: Theme.text3;
-    font-size: 12px;
+    color: Theme.dim;
+    font-size: 13px;
     vertical-alignment: center;
-}
-
-export component Kbd inherits Rectangle {
-    in property <string> text;
-    in property <bool> muted;
-    horizontal-stretch: 0;
-    height: 19px;
-    min-width: 19px;
-    border-radius: 5px;
-    border-width: 1px;
-    border-color: muted ? #00000030 : Theme.line2;
-    background: muted ? #00000018 : #ffffff0a;
-    HorizontalLayout {
-        padding-left: 5px;
-        padding-right: 5px;
-        Text {
-            text: root.text;
-            color: root.muted ? #03150db0 : Theme.text2;
-            font-size: 10.5px;
-            font-weight: 600;
-            vertical-alignment: center;
-            horizontal-alignment: center;
-        }
-    }
 }
 
 export component Spinner inherits Rectangle {
     in property <length> size: 14px;
-    in property <color> ink: Theme.text2;
+    in property <color> ink: Theme.dim;
     width: size;
     height: size;
     property <float> t;
@@ -108,56 +82,140 @@ export component Spinner inherits Rectangle {
     }
 }
 
-// variant: 0 ghost, 1 soft, 2 primary
-export component Btn inherits Rectangle {
+// what buttons and pills look like; kind: 0 plain, 1 main action
+component PillFace inherits Rectangle {
     in property <string> text;
-    in property <IconKind> icon;
-    in property <bool> has-icon;
-    in property <int> variant: 0;
-    in property <bool> enabled: true;
+    in property <bool> on;
+    in property <bool> hot;
+    in property <bool> main;
+    in property <bool> small;
     in property <bool> busy;
-    in property <string> hint;
-    in property <length> font-size: 12.5px;
-    in property <length> pad-x: 11px;
-    in property <string> label: text;
+    in property <length> font-size: small ? 13px : 14px;
+    in property <length> pad-x: small ? 11px : 14px;
+    height: small ? 28px : 34px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: self.height / 2;
+    border-width: 1px;
+    background: main ? (hot ? Theme.accent-hi : Theme.accent) : on ? Theme.sheet : Theme.raised;
+    border-color: main ? self.background : on ? Theme.sheet : hot ? Theme.accent : Theme.line;
+    animate background, border-color { duration: Motion.fast; }
+    HorizontalLayout {
+        padding-left: root.pad-x;
+        padding-right: root.pad-x;
+        spacing: 7px;
+        alignment: center;
+        if root.busy: VerticalLayout { alignment: center; Spinner { size: 13px; ink: root.main || root.on ? Theme.ink : Theme.dim; } }
+        Text {
+            accessible-role: none;
+            text: root.text;
+            color: root.main || root.on ? Theme.ink : Theme.text;
+            font-size: root.font-size;
+            font-weight: root.main ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+    @children
+}
+
+export component Btn inherits PillFace {
+    in property <bool> enabled: true;
+    in property <string> label: self.text;
     callback clicked();
     accessible-role: button;
     accessible-label: label;
     accessible-enabled: enabled;
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
-    height: 30px;
+    hot: ta.has-hover && enabled;
+    opacity: enabled ? 1 : 0.45;
+    KeyFocus { enabled: root.enabled; ring-radius: root.border-radius; activated => { root.clicked(); } }
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+}
+
+// a pill that switches something on or off
+export component Chip inherits PillFace {
+    in property <string> label: self.text;
+    in property <bool> enabled: true;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    hot: ta.has-hover && enabled;
+    opacity: enabled ? 1 : 0.45;
+    KeyFocus { enabled: root.enabled; ring-radius: root.border-radius; activated => { root.clicked(); } }
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+}
+
+// one of several choices, as a row of pills
+export component Pills inherits Rectangle {
+    in property <[string]> labels;
+    in property <int> current;
+    in property <bool> small;
+    in property <string> label;
+    in property <length> spacing: small ? 4px : 6px;
+    callback selected(int);
+    accessible-role: radio-group;
+    accessible-label: label;
     horizontal-stretch: 0;
     vertical-stretch: 0;
-    border-radius: 9px;
-    opacity: enabled ? 1 : 0.38;
-    background: variant == 2 ? (Theme.flat ? (ta.has-hover && enabled ? #38d8a1 : #2bce95) : ta.has-hover && enabled ? @linear-gradient(135deg, #5cecb8 0%, #14c48b 100%) : @linear-gradient(135deg, #46e3aa 0%, Theme.accent2 100%))
-        : variant == 1 ? (ta.has-hover && enabled ? #ffffff1a : #ffffff0f)
-        : (ta.has-hover && enabled ? #ffffff0e : transparent);
-    border-width: variant == 1 ? 1px : 0px;
-    border-color: Theme.line2;
-    drop-shadow-blur: variant == 2 ? 18px : 0px;
-    drop-shadow-offset-y: variant == 2 ? 6px : 0px;
-    drop-shadow-color: variant == 2 ? #10b98166 : transparent;
-    transform-scale: ta.pressed && enabled ? 0.96 : 1;
-    animate background, transform-scale { duration: Motion.fast; }
-    property <color> fg: variant == 2 ? Theme.accent-ink : ta.has-hover && enabled ? Theme.text : (variant == 1 ? Theme.text : Theme.text2);
+    height: small ? 28px : 34px;
+    row := HorizontalLayout {
+        spacing: root.spacing;
+        alignment: start;
+        for l[i] in root.labels: PillFace {
+            accessible-role: radio-button;
+            accessible-label: l;
+            accessible-checkable: true;
+            accessible-checked: i == root.current;
+            accessible-action-default => { root.selected(i); }
+            text: l;
+            small: root.small;
+            on: i == root.current;
+            hot: ta.has-hover;
+            ta := TouchArea { mouse-cursor: pointer; clicked => { root.selected(i); } }
+        }
+    }
+    KeyFocus {
+        steps: true;
+        step(d) => { root.selected(clamp(root.current + d, 0, root.labels.length - 1)); }
+    }
+}
+
+// a button that looks like a link
+export component Link inherits Rectangle {
+    in property <string> text;
+    in property <string> label: self.text;
+    in property <bool> enabled: true;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    height: 24px;
+    opacity: enabled ? 1 : 0.45;
     HorizontalLayout {
-        padding-left: root.pad-x;
-        padding-right: root.pad-x;
-        spacing: 6px;
-        alignment: center;
-        if root.busy: Spinner { size: 12px; y: (parent.height - self.height) / 2; }
-        if root.has-icon && !root.busy: Icon { kind: root.icon; color: root.fg; size: 15px; y: (parent.height - self.height) / 2; }
-        if root.text != "": Text {
+        padding-left: 4px;
+        padding-right: 4px;
+        Text {
+            accessible-role: none;
             text: root.text;
-            color: root.fg;
-            font-size: root.font-size;
-            font-weight: 600;
+            color: ta.has-hover && root.enabled ? Theme.accent-hi : Theme.accent;
+            font-size: 13px;
             vertical-alignment: center;
         }
-        if root.hint != "": Kbd { text: root.hint; y: (parent.height - self.height) / 2; muted: root.variant == 2; }
     }
-    KeyFocus { enabled: root.enabled; ring-radius: root.border-radius; activated => { root.clicked(); } }
+    KeyFocus { enabled: root.enabled; ring-radius: 6px; activated => { root.clicked(); } }
     ta := TouchArea {
         mouse-cursor: root.enabled ? pointer : default;
         clicked => { if (root.enabled) { root.clicked(); } }
@@ -167,10 +225,11 @@ export component Btn inherits Rectangle {
 export component IconBtn inherits Rectangle {
     in property <IconKind> icon;
     in property <bool> enabled: true;
-    in property <bool> danger;
     in property <length> size: 30px;
     in property <length> icon-size: 16px;
     in property <string> label;
+    in property <color> ink: Theme.text;
+    in property <color> hover: Theme.chosen;
     callback clicked();
     accessible-role: button;
     accessible-label: label;
@@ -180,127 +239,21 @@ export component IconBtn inherits Rectangle {
     height: size;
     horizontal-stretch: 0;
     vertical-stretch: 0;
-    border-radius: 9px;
-    opacity: enabled ? 1 : 0.3;
-    background: ta.has-hover && enabled ? (danger ? #f871711a : #ffffff10) : transparent;
-    transform-scale: ta.pressed && enabled ? 0.88 : 1;
-    animate background, transform-scale { duration: Motion.fast; }
+    border-radius: size / 2;
+    opacity: enabled ? 1 : 0.4;
+    background: ta.has-hover && enabled ? hover : transparent;
+    animate background { duration: Motion.fast; }
     Icon {
         kind: root.icon;
         size: root.icon-size;
-        color: ta.has-hover && root.enabled ? (root.danger ? Theme.danger : Theme.text) : Theme.text3;
+        color: root.ink;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
     }
-    KeyFocus { enabled: root.enabled; activated => { root.clicked(); } }
+    KeyFocus { enabled: root.enabled; ring-radius: root.border-radius; activated => { root.clicked(); } }
     ta := TouchArea {
         mouse-cursor: root.enabled ? pointer : default;
         clicked => { if (root.enabled) { root.clicked(); } }
-    }
-}
-
-// small pill that switches something on or off
-export component Chip inherits Rectangle {
-    in property <string> text;
-    in property <string> label: text;
-    in property <bool> on;
-    in property <color> pc: Theme.accent;
-    callback clicked();
-    accessible-role: button;
-    accessible-label: label;
-    accessible-checkable: true;
-    accessible-checked: on;
-    accessible-action-default => { root.clicked(); }
-    height: 24px;
-    horizontal-stretch: 0;
-    border-radius: 12px;
-    border-width: 1px;
-    border-color: on ? pc.transparentize(45%) : ta.has-hover ? #ffffff38 : Theme.line2;
-    background: on ? pc.transparentize(90%) : transparent;
-    animate border-color, background { duration: Motion.fast; }
-    HorizontalLayout {
-        padding-left: 9px;
-        padding-right: 9px;
-        Text {
-            text: root.text;
-            color: root.on ? root.pc : ta.has-hover ? Theme.text : Theme.text3;
-            font-size: 11.5px;
-            font-weight: 600;
-            vertical-alignment: center;
-        }
-    }
-    KeyFocus { ring-radius: 12px; activated => { root.clicked(); } }
-    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
-}
-
-// equal-width segmented control with a pill that glides to the selection
-export component Segmented inherits Rectangle {
-    in property <[string]> labels;
-    in property <[string]> subs;
-    in property <int> current;
-    in property <length> font-size: 12.5px;
-    in property <string> label;
-    callback selected(int);
-    accessible-role: radio-group;
-    accessible-label: label;
-    property <length> pad: 3px;
-    property <length> seg-w: (self.width - 2 * pad) / max(1, labels.length);
-    height: subs.length > 0 ? 44px : 30px;
-    border-radius: 11px;
-    background: #00000047;
-    border-width: 1px;
-    border-color: Theme.line;
-    Rectangle {
-        x: root.pad + root.current * root.seg-w;
-        y: root.pad;
-        width: root.seg-w;
-        height: root.height - 2 * root.pad;
-        border-radius: 8px;
-        background: Theme.flat ? #202d28 : @linear-gradient(180deg, #24322c 0%, #1c2823 100%);
-        border-width: 1px;
-        border-color: Theme.line2;
-        drop-shadow-blur: 10px;
-        drop-shadow-offset-y: 3px;
-        drop-shadow-color: #00000090;
-        animate x { duration: Motion.med; easing: Ease.spring; }
-    }
-    KeyFocus {
-        steps: true;
-        ring-radius: 11px;
-        step(d) => { root.selected(clamp(root.current + d, 0, root.labels.length - 1)); }
-    }
-    for l[i] in labels: Rectangle {
-        accessible-role: radio-button;
-        accessible-label: root.subs.length > i ? l + ", " + root.subs[i] : l;
-        accessible-checkable: true;
-        accessible-checked: i == root.current;
-        accessible-action-default => { root.selected(i); }
-        x: root.pad + i * root.seg-w;
-        y: root.pad;
-        width: root.seg-w;
-        height: root.height - 2 * root.pad;
-        VerticalLayout {
-            alignment: center;
-            spacing: 1px;
-            Text {
-                text: l;
-                horizontal-alignment: center;
-                font-size: root.font-size;
-                font-weight: 600;
-                color: i == root.current ? Theme.text : seg-ta.has-hover ? Theme.text2 : Theme.text3;
-                animate color { duration: Motion.fast; }
-            }
-            if root.subs.length > i: Text {
-                text: root.subs[i];
-                horizontal-alignment: center;
-                font-size: 10.5px;
-                color: i == root.current ? Theme.accent : Theme.text3;
-            }
-        }
-        seg-ta := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.selected(i); }
-        }
     }
 }
 
@@ -313,25 +266,23 @@ export component Switch inherits Rectangle {
     accessible-checkable: true;
     accessible-checked: checked;
     accessible-action-default => { root.toggled(!root.checked); }
-    width: 38px;
-    height: 22px;
-    border-radius: 11px;
-    background: checked ? Theme.accent2 : #ffffff14;
-    border-width: checked ? 0px : 1px;
-    border-color: Theme.line2;
+    width: 40px;
+    height: 24px;
+    border-radius: 12px;
+    background: checked ? Theme.accent : Theme.raised;
+    border-width: 1px;
+    border-color: checked ? Theme.accent : Theme.felt-line;
     animate background { duration: Motion.med; }
     Rectangle {
-        x: root.checked ? root.width - self.width - 3px : 3px;
-        y: 3px;
+        x: root.checked ? root.width - self.width - 4px : 4px;
+        y: 4px;
         width: 16px;
         height: 16px;
         border-radius: 8px;
-        background: white;
-        drop-shadow-blur: 4px;
-        drop-shadow-color: #00000080;
-        animate x { duration: Motion.med; easing: Ease.spring; }
+        background: root.checked ? Theme.ink : Theme.dim;
+        animate x { duration: Motion.med; easing: Ease.smooth; }
     }
-    KeyFocus { ring-radius: 11px; activated => { root.toggled(!root.checked); } }
+    KeyFocus { ring-radius: 12px; activated => { root.toggled(!root.checked); } }
     TouchArea {
         mouse-cursor: pointer;
         clicked => { root.toggled(!root.checked); }
@@ -346,42 +297,46 @@ export component SwitchRow inherits HorizontalLayout {
     spacing: 14px;
     VerticalLayout {
         alignment: center;
-        Text { text: root.label; color: Theme.text; font-size: 13px; font-weight: 600; }
-        if root.hint != "": Text { text: root.hint; color: Theme.text3; font-size: 11.5px; wrap: word-wrap; }
+        horizontal-stretch: 1;
+        Text { text: root.label; color: Theme.text; font-size: 14px; }
+        if root.hint != "": Text { text: root.hint; color: Theme.dim; font-size: 13px; wrap: word-wrap; }
     }
-    Switch {
-        label: root.label;
-        checked: root.checked;
-        toggled(v) => { root.toggled(v); }
-        y: (parent.height - self.height) / 2;
+    VerticalLayout {
+        alignment: center;
+        Switch { label: root.label; checked: root.checked; toggled(v) => { root.toggled(v); } }
     }
 }
 
-// whole-number input 0..100 that commits on every valid keystroke
-export component NumInput inherits Rectangle {
+component Field inherits Rectangle {
+    in property <bool> focused;
+    in property <bool> error;
+    height: 34px;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: error ? Theme.bad : focused ? Theme.accent : Theme.felt-line;
+    background: Theme.raised;
+    animate border-color { duration: Motion.fast; }
+}
+
+// whole-number input that commits on every valid keystroke
+export component NumInput inherits Field {
     in property <int> value;
     in property <int> minimum: 0;
     in property <int> maximum: 100;
     in property <string> label;
     callback edited(int);
-    width: 52px;
-    height: 30px;
-    border-radius: 8px;
-    border-width: 1px;
-    border-color: ti.has-focus ? Theme.accent : Theme.line2;
-    background: #00000040;
-    animate border-color { duration: Motion.fast; }
+    focused: ti.has-focus;
+    width: 54px;
     changed value => { if (!ti.has-focus) { ti.text = root.value; } }
     ti := TextInput {
         accessible-label: root.label;
         text: root.value;
         input-type: number;
         color: Theme.text;
-        font-size: 13px;
-        font-weight: 600;
+        font-size: 14px;
         horizontal-alignment: center;
         vertical-alignment: center;
-        selection-background-color: #34d39955;
+        selection-background-color: Theme.felt-line;
         edited => {
             if (self.text.is-float()) {
                 root.edited(clamp(round(self.text.to-float()), root.minimum, root.maximum));
@@ -392,49 +347,45 @@ export component NumInput inherits Rectangle {
 }
 
 // one-line text field that reports every edit; `error` tints it
-export component TextField inherits Rectangle {
+export component TextField inherits Field {
     in property <string> value;
     in property <string> placeholder;
     in property <string> label;
-    in property <bool> error;
     out property <string> text: ti.text;
     out property <bool> has-focus: ti.has-focus;
     callback edited(string);
     callback accepted(string);
     public function clear() { ti.text = ""; }
-    height: 30px;
+    public function type-here() { ti.focus(); }
+    focused: ti.has-focus;
+    height: 38px;
     min-width: 120px;
-    border-radius: 8px;
-    border-width: 1px;
-    border-color: error ? Theme.danger : ti.has-focus ? Theme.accent : Theme.line2;
-    background: #00000040;
     clip: true;
-    animate border-color { duration: Motion.fast; }
-    changed value => { if (ti.text != root.value) { ti.text = root.value; } }
+    changed value => { if (ti.text != root.value && !ti.has-focus) { ti.text = root.value; } }
     if ti.text == "": Text {
-        x: 10px;
-        width: root.width - 20px;
+        x: 14px;
+        width: root.width - 28px;
         text: root.placeholder;
-        color: Theme.text3;
-        font-size: 12.5px;
+        color: Theme.dim;
+        font-size: 14px;
         vertical-alignment: center;
         overflow: elide;
         accessible-role: none;
     }
     ti := TextInput {
-        x: 10px;
-        width: root.width - 20px;
+        x: 14px;
+        width: root.width - 28px;
         accessible-label: root.label;
         accessible-placeholder-text: root.placeholder;
         text: root.value;
         color: Theme.text;
-        font-size: 13px;
-        font-weight: 600;
+        font-size: 15px;
         single-line: true;
         vertical-alignment: center;
-        selection-background-color: #34d39955;
+        selection-background-color: Theme.felt-line;
         edited => { root.edited(self.text); }
         accepted => { root.accepted(self.text); }
+        changed has-focus => { if (!self.has-focus && !root.error && root.value != "") { self.text = root.value; } }
     }
 }
 
@@ -442,8 +393,7 @@ export component TextField inherits Rectangle {
 export component RangeSlider inherits Rectangle {
     in property <int> lo;
     in property <int> hi;
-    in property <color> pc;
-    in property <bool> compact;
+    in property <color> pc: Theme.accent;
     in property <string> label: "Range";
     callback range-changed(int, int);
     function nudge(knob: int, by: int) {
@@ -457,30 +407,28 @@ export component RangeSlider inherits Rectangle {
     property <int> start-lo;
     property <int> start-hi;
     property <length> start-x;
-    property <length> knob: compact ? 13px : 18px;
-    height: compact ? 22px : 30px;
+    property <length> knob: 18px;
+    // the knobs stay inside at both ends
+    property <length> span: self.width - knob;
+    height: 30px;
     min-width: 120px;
 
     pure function val(x: length) -> int {
-        return clamp(round(x / self.width * 100), 0, 100);
+        return clamp(round((x - knob / 2) / root.span * 100), 0, 100);
     }
 
     Rectangle {  // track
         y: (root.height - self.height) / 2;
-        height: root.compact ? 4px : 6px;
-        border-radius: self.height / 2;
-        background: Theme.flat ? #ffffff18 : @linear-gradient(90deg, #ffffff0a 0%, #ffffff24 100%);
+        height: 8px;
+        border-radius: 4px;
+        background: Theme.page;
     }
     Rectangle {  // band
-        x: root.width * root.lo / 100;
-        width: root.width * (root.hi - root.lo) / 100;
+        x: root.knob / 2 + root.span * root.lo / 100;
+        width: root.span * (root.hi - root.lo) / 100;
         y: (root.height - self.height) / 2;
-        height: root.compact ? 4px : 6px;
-        border-radius: self.height / 2;
-        background: Theme.flat ? root.pc : @linear-gradient(90deg, root.pc.transparentize(60%) 0%, root.pc 100%);
-        drop-shadow-blur: 10px;
-        drop-shadow-color: root.pc.transparentize(55%);
-        animate x, width { duration: root.drag == 0 ? Motion.med : 0ms; easing: Ease.smooth; }
+        height: 8px;
+        background: root.pc;
     }
     for k in 2: kn := Rectangle {
         accessible-role: slider;
@@ -493,32 +441,13 @@ export component RangeSlider inherits Rectangle {
         accessible-action-decrement => { root.nudge(k, -1); }
         accessible-action-set-value(v) => { if (v.is-float()) { root.nudge(k, round(v.to-float()) - self.v); } }
         property <int> v: k == 0 ? root.lo : root.hi;
-        property <bool> hot: root.drag == k + 1 || knob-ta.has-hover;
-        x: root.width * v / 100 - self.width / 2;
+        x: root.span * v / 100;
         y: (root.height - self.height) / 2;
-        width: hot ? root.knob + 2px : root.knob;
-        height: self.width;
-        border-radius: self.width / 2;
-        background: white;
-        border-width: root.compact ? 2px : 3px;
-        border-color: root.pc;
-        drop-shadow-blur: hot ? 14px : 6px;
-        drop-shadow-color: hot ? root.pc.transparentize(30%) : #00000099;
-        animate x { duration: root.drag == 0 ? Motion.med : 0ms; easing: Ease.smooth; }
-        animate width, drop-shadow-blur { duration: Motion.fast; }
+        width: root.knob;
+        height: root.knob;
+        border-radius: root.knob / 2;
+        background: Theme.sheet;
         KeyFocus { steps: true; ring-radius: parent.width / 2; step(d) => { root.nudge(k, d); } }
-        knob-ta := TouchArea { }
-        if !root.compact && kn.hot: Rectangle {
-            y: -26px;
-            x: (parent.width - self.width) / 2;
-            width: 30px;
-            height: 20px;
-            border-radius: 6px;
-            background: Theme.bg2;
-            border-width: 1px;
-            border-color: Theme.line2;
-            Text { text: kn.v; color: Theme.text; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
-        }
     }
     TouchArea {
         mouse-cursor: root.drag == 3 ? grabbing : pointer;
@@ -527,9 +456,9 @@ export component RangeSlider inherits Rectangle {
                 root.start-x = self.mouse-x;
                 root.start-lo = root.lo;
                 root.start-hi = root.hi;
-                if (abs(self.mouse-x - root.width * root.lo / 100) <= root.knob) {
+                if (abs(root.val(self.mouse-x) - root.lo) * root.span / 100 <= root.knob / 2) {
                     root.drag = 1;
-                } else if (abs(self.mouse-x - root.width * root.hi / 100) <= root.knob) {
+                } else if (abs(root.val(self.mouse-x) - root.hi) * root.span / 100 <= root.knob / 2) {
                     root.drag = 2;
                 } else if (root.val(self.mouse-x) > root.lo && root.val(self.mouse-x) < root.hi && root.hi - root.lo < 100) {
                     root.drag = 3;
@@ -549,118 +478,40 @@ export component RangeSlider inherits Rectangle {
                 root.range-changed(root.lo, max(root.val(self.mouse-x), root.lo + 1));
             } else if (root.drag == 3) {
                 let w = root.start-hi - root.start-lo;
-                let nlo = clamp(round(root.start-lo + (self.mouse-x - root.start-x) / root.width * 100), 0, 100 - w);
+                let nlo = clamp(round(root.start-lo + (self.mouse-x - root.start-x) / root.span * 100), 0, 100 - w);
                 root.range-changed(nlo, nlo + w);
             }
         }
     }
 }
 
-export component ProgressRing inherits Rectangle {
+export component ProgressBar inherits Rectangle {
     in property <float> value;
-    in property <length> size: 44px;
-    in property <length> stroke: 4px;
+    in property <string> label: "Progress";
     accessible-role: progress-indicator;
-    accessible-label: "Progress";
+    accessible-label: label;
     accessible-value: round(value * 100);
     accessible-value-minimum: 0;
     accessible-value-maximum: 100;
-    width: size;
-    height: size;
-    property <float> shown: value;
-    animate shown { duration: Motion.med; easing: Ease.smooth; }
-    property <float> v: clamp(shown, 0.001, 0.9999);
-    Path {
-        width: root.size; height: root.size;
-        viewbox-width: 100; viewbox-height: 100;
-        stroke: #ffffff1a; stroke-width: root.stroke; fill: transparent;
-        commands: "M 50 6 A 44 44 0 1 1 49.99 6";
-    }
-    Path {
-        width: root.size; height: root.size;
-        viewbox-width: 100; viewbox-height: 100;
-        stroke: Theme.accent; stroke-width: root.stroke; fill: transparent;
-        stroke-line-cap: round;
-        property <angle> a: root.v * 360deg - 90deg;
-        commands: "M 50 6 A 44 44 0 \{root.v > 0.5 ? 1 : 0} 1 \{50 + 44 * cos(a)} \{50 + 44 * sin(a)}";
-    }
-}
-
-// one ring segment of the pot-share donut; springs to new arcs
-component DonutArc inherits Path {
-    in property <float> start;
-    in property <float> len;
-    in property <length> size;
-    in property <bool> hot;
-    property <float> s: start;
-    property <float> l: len;
-    animate s, l { duration: Motion.slow; easing: Ease.spring; }
-    property <float> gap: 0.006;
-    property <float> ll: max(0, min(l - gap, 0.9999));
-    property <angle> a0: s * 360deg - 90deg;
-    property <angle> a1: (s + ll) * 360deg - 90deg;
-    width: size;
-    height: size;
-    viewbox-width: 100;
-    viewbox-height: 100;
-    fill: transparent;
-    stroke-width: hot ? 13px : 10px;
-    animate stroke-width { duration: Motion.fast; }
-    commands: ll <= 0.0005 ? "" : "M \{50 + 42 * cos(a0)} \{50 + 42 * sin(a0)} A 42 42 0 \{ll > 0.5 ? 1 : 0} 1 \{50 + 42 * cos(a1)} \{50 + 42 * sin(a1)}";
-}
-
-export component Donut inherits Rectangle {
-    in property <[DonutSeg]> segs;
-    in property <length> size: 168px;
-    in property <string> label;
-    in property <float> value;
-    in property <color> label-color;
-    in property <bool> stale;
-    width: size;
-    height: size;
-    opacity: stale ? 0.45 : 1;
-    animate opacity { duration: Motion.fade; }
-    Path {
-        width: root.size; height: root.size;
-        viewbox-width: 100; viewbox-height: 100;
-        stroke: #ffffff0d; stroke-width: 10px; fill: transparent;
-        commands: "M 50 8 A 42 42 0 1 1 49.99 8";
-    }
-    for s in segs: DonutArc {
-        size: root.size;
-        start: s.start;
-        len: s.len;
-        stroke: s.color;
-    }
-    property <float> shown: value;
-    animate shown { duration: Motion.slow; easing: Ease.smooth; }
-    VerticalLayout {
-        alignment: center;
-        Text { text: root.label; color: root.label-color; font-size: 11px; font-weight: 700; letter-spacing: 1px; horizontal-alignment: center; }
-        Text { text: root.shown.to-fixed(1) + "%"; color: Theme.text; font-size: 24px; font-weight: 700; horizontal-alignment: center; }
-    }
-}
-
-// stacked made-hand bar; segments spring to new widths
-export component HtBar inherits Rectangle {
-    in property <[HtSeg]> segs;
-    in property <bool> labels;
+    height: 8px;
+    border-radius: 4px;
+    background: Theme.page;
     clip: true;
-    border-radius: labels ? 7px : 3px;
-    background: #ffffff0a;
-    for s in segs: Rectangle {
-        x: root.width * s.x / 100;
-        width: max(0px, root.width * s.w / 100 - (root.labels ? 2px : 1px));
-        height: root.height;
-        background: s.color;
-        animate x, width { duration: Motion.slow; easing: Ease.smooth; }
-        if root.labels && s.w >= 8: Text {
-            text: round(s.w) + "%";
-            color: #000000b0;
-            font-size: 11px;
-            font-weight: 700;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+    Rectangle {
+        x: 0;
+        width: root.width * clamp(root.value, 0, 1);
+        background: Theme.accent;
+        animate width { duration: Motion.med; }
+    }
+}
+
+// fades its content in when created
+export component FadeIn inherits Rectangle {
+    property <bool> on: false;
+    Timer { interval: 1ms; running: !root.on; triggered => { root.on = true; } }
+    opacity: on ? 1 : 0;
+    animate opacity { duration: Motion.fade; }
+    VerticalLayout {
+        @children
     }
 }

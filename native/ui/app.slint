@@ -1,23 +1,23 @@
-// PLO5 Equity Lab — native window: sidebar, views, and the overlay layers
-// (flying cards, the gliding slot ring, dialogs, toasts).
+// PLO5 Equity Lab — native window: the bar at the top, the screens, and the
+// layers over them (flying cards, dialogs, toasts).
 
-import "fonts/Inter-Regular.ttf";
-import "fonts/Inter-SemiBold.ttf";
-import "fonts/Inter-Bold.ttf";
+import "fonts/Outfit-Regular.ttf";
+import "fonts/Outfit-Medium.ttf";
+import "fonts/Outfit-SemiBold.ttf";
+import "fonts/Outfit-Bold.ttf";
 
-import { Data, Theme, Motion, Ease, HtSeg, HtRow, Flight, Toast, PlayerData, Preset, DonutSeg, LegendRow, RangeItem, TypeHelp, NextCell, Curve } from "data.slint";
-import { Icon, IconKind } from "icons.slint";
+import { Data, Theme, Motion, Ease, Flight, Toast, PlayerData, Preset, RangeItem, TypeHelp, Total, SheetCell, RunCell, RangeCell, Seg, GroupRow, TypeCell, TypeRow, Curve, TypeBar, Sample, StatRow } from "data.slint";
 import { PlayingCard } from "cards.slint";
-import { KeyFocus } from "widgets.slint";
-import { AnalysisModal, RangesModal, TypesModal } from "dialogs.slint";
-import { CalculatorView, FadeIn } from "calculator.slint";
+import { KeyFocus, Btn, Dim, FadeIn } from "widgets.slint";
+import { RangesModal, TypesModal } from "dialogs.slint";
+import { CalculatorView } from "calculator.slint";
+import { RangesView } from "ranges.slint";
 import { EquityTrainerView, StackOffTrainerView } from "trainer.slint";
 import { SettingsView } from "settings.slint";
 
-export { Data, Theme, Motion, HtSeg, HtRow, Flight, Toast, PlayerData, Preset, DonutSeg, LegendRow, RangeItem, TypeHelp, NextCell, Curve }
+export { Data, Theme, Motion, Flight, Toast, PlayerData, Preset, RangeItem, TypeHelp, Total, SheetCell, RunCell, RangeCell, Seg, GroupRow, TypeCell, TypeRow, Curve, TypeBar, Sample, StatRow }
 
-component NavItem inherits Rectangle {
-    in property <IconKind> icon;
+component NavPill inherits Rectangle {
     in property <string> label;
     in property <bool> on;
     callback clicked();
@@ -26,49 +26,27 @@ component NavItem inherits Rectangle {
     accessible-item-selectable: true;
     accessible-item-selected: on;
     accessible-action-default => { root.clicked(); }
-    width: 66px;
-    height: 62px;
-    VerticalLayout {
-        alignment: center;
-        spacing: 5px;
-        HorizontalLayout {
-            alignment: center;
-            Icon {
-                kind: root.icon;
-                size: 20px;
-                color: root.on ? Theme.accent : ta.has-hover ? Theme.text2 : Theme.text3;
-                transform-scale: root.on ? 1.08 : 1;
-                animate color { duration: Motion.fast; }
-                animate transform-scale { duration: Motion.med; easing: Ease.spring; }
-            }
-        }
-        Text {
-            text: root.label;
-            color: root.on ? Theme.text : ta.has-hover ? Theme.text2 : Theme.text3;
-            font-size: 11px;
-            font-weight: 600;
-            horizontal-alignment: center;
-            animate color { duration: Motion.fast; }
-        }
+    height: 34px;
+    horizontal-stretch: 0;
+    border-radius: 17px;
+    border-width: 1px;
+    background: on ? Theme.sheet : Theme.raised;
+    border-color: on ? Theme.sheet : ta.has-hover ? Theme.accent : Theme.line;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        Text { accessible-role: none; text: root.label; color: root.on ? Theme.ink : Theme.text; font-size: 14px; vertical-alignment: center; }
     }
-    KeyFocus { ring-radius: 14px; activated => { root.clicked(); } }
+    KeyFocus { ring-radius: 17px; activated => { root.clicked(); } }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
-component ViewSlot inherits Rectangle {
+component Screen inherits Rectangle {
     in property <bool> on;
     opacity: on ? 1 : 0;
-    visible: self.opacity > 0.01;
+    // at once when it is chosen: only what is visible takes the keyboard
+    visible: on || self.opacity > 0.01;
     animate opacity { duration: Motion.fade; }
-    VerticalLayout {
-        padding-left: 26px;
-        padding-right: 14px;
-        padding-top: 18px;
-        padding-bottom: 14px;
-        y: root.on ? 0px : 14px;
-        animate y { duration: Motion.med; easing: Ease.smooth; }
-        @children
-    }
 }
 
 export component AppWindow inherits Window {
@@ -78,33 +56,17 @@ export component AppWindow inherits Window {
     preferred-height: 920px;
     min-width: 1100px;
     min-height: 700px;
-    default-font-family: "Inter";
-    background: Theme.bg;
+    default-font-family: "Outfit";
+    default-font-size: 14px;
+    background: Theme.page;
 
     public function refocus() { fs.focus(); }
-
-    // ambient light, like the web UI's background
-    Rectangle {
-        x: root.width * 0.35;
-        y: -root.height * 0.45;
-        width: root.width;
-        height: root.height;
-        background: @radial-gradient(circle, #34d39912 0%, #34d39900 60%);
-    }
-    Rectangle {
-        x: -root.width * 0.45;
-        y: root.height * 0.55;
-        width: root.width;
-        height: root.height;
-        background: @radial-gradient(circle, #f4c94c0b 0%, #f4c94c00 60%);
-    }
 
     fs := FocusScope {
         init => { self.focus(); }
         key-pressed(e) => {
             if (e.modifiers.control && (e.text == "1" || e.text == "2" || e.text == "3" || e.text == "4")) {
-                Data.view = e.text.to-float() - 1;
-                Data.view-changed(Data.view);
+                Data.go(e.text == "1" ? 0 : e.text == "2" ? 4 : e.text == "3" ? 1 : 3);
                 return accept;
             }
             let name = e.text == Key.Return ? "Enter" : e.text == Key.Escape ? "Escape" : e.text == Key.Backspace ? "Backspace" : e.text == Key.Delete ? "Delete" : e.text;
@@ -112,173 +74,81 @@ export component AppWindow inherits Window {
             return reject;
         }
 
-        HorizontalLayout {
-            // sidebar
-            Rectangle {
-                width: 84px;
-                background: #080c0a99;
-                Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
+        // the bar
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: 52px;
+            background: Theme.panel;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 4px;
+                Text { text: "PLO5 Equity Lab"; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; }
+                Rectangle { width: 12px; }
                 VerticalLayout {
-                    padding-top: 16px;
-                    padding-bottom: 14px;
-                    spacing: 6px;
-                    alignment: start;
+                    alignment: center;
                     HorizontalLayout {
-                        alignment: center;
-                        padding-bottom: 12px;
-                        Image { accessible-role: none; source: @image-url("assets/logo.svg"); width: 34px; height: 34px; }
-                    }
-                    HorizontalLayout {
-                        alignment: center;
-                        Rectangle {
-                            width: 66px;
-                            height: 4 * 62px + 3 * 6px;
-                            accessible-role: tab-list;
-                            accessible-label: "Views";
-                            // the selection pill glides between items
-                            Rectangle {
-                                y: Data.view * 68px;
-                                height: 62px;
-                                border-radius: 14px;
-                                background: Theme.flat ? #34d3991c : @linear-gradient(180deg, #34d39929 0%, #34d3990f 100%);
-                                border-width: 1px;
-                                border-color: #34d39938;
-                                drop-shadow-blur: 18px;
-                                drop-shadow-offset-y: 6px;
-                                drop-shadow-color: #34d39933;
-                                animate y { duration: Motion.med; easing: Ease.spring; }
-                            }
-                            for item[i] in [
-                                { icon: IconKind.equity, label: "Equity" },
-                                { icon: IconKind.target, label: "Trainer" },
-                                { icon: IconKind.stack, label: "Stack-off" },
-                                { icon: IconKind.settings, label: "Settings" },
-                            ]: NavItem {
-                                y: i * 68px;
-                                icon: item.icon;
-                                label: item.label;
-                                on: Data.view == i;
-                                clicked => { Data.view = i; Data.view-changed(i); }
-                            }
-                        }
-                    }
-                }
-                // engine status at the bottom
-                Rectangle {
-                    y: parent.height - self.height - 16px;
-                    x: (parent.width - self.width) / 2;
-                    width: 66px;
-                    height: 46px;
-                    border-radius: 12px;
-                    background: st-ta.has-hover ? #ffffff0a : transparent;
-                    VerticalLayout {
-                        alignment: center;
                         spacing: 4px;
-                        HorizontalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 8px;
-                                height: 8px;
-                                border-radius: 4px;
-                                background: Data.rank-busy || !Data.engine-ready ? Theme.warn : Theme.accent;
-                                drop-shadow-blur: 8px;
-                                drop-shadow-color: self.background;
-                            }
-                        }
-                        Text {
-                            text: Data.rank-busy ? "table " + floor(Data.rank-frac * 100) + "%" : Data.engine-ready ? Data.ncpu + " threads" : "starting";
-                            color: Theme.text3;
-                            font-size: 10.5px;
-                            horizontal-alignment: center;
-                        }
+                        accessible-role: tab-list;
+                        accessible-label: "Screens";
+                        NavPill { label: "Calculator"; on: Data.view == 0; clicked => { Data.go(0); } }
+                        NavPill { label: "Ranges"; on: Data.view == 4; clicked => { Data.go(4); } }
+                        NavPill { label: "Trainer"; on: Data.view == 1 || Data.view == 2; clicked => { Data.go(1); } }
                     }
-                    accessible-role: button;
-                    accessible-label: "Engine status: " + (Data.rank-busy ? "building the rank table" : Data.ncpu + " threads ready");
-                    accessible-action-default => { Data.view = 3; Data.view-changed(3); }
-                    st-ta := TouchArea { mouse-cursor: pointer; clicked => { Data.view = 3; Data.view-changed(3); } }
                 }
-            }
-
-            // views
-            Rectangle {
-                horizontal-stretch: 1;
-                ViewSlot { on: Data.view == 0; CalculatorView { } }
-                ViewSlot { on: Data.view == 1; EquityTrainerView { } }
-                ViewSlot { on: Data.view == 2; StackOffTrainerView { } }
-                ViewSlot { on: Data.view == 3; SettingsView { } }
+                Rectangle { horizontal-stretch: 1; }
+                if Data.rank-busy: Dim { text: "Building the rank table, " + floor(Data.rank-frac * 100) + "%"; }
+                Rectangle { width: 8px; }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 4px;
+                        NavPill { label: "Settings"; on: Data.view == 3; clicked => { Data.go(3); } }
+                        Btn { text: "Open Poker Solver"; clicked => { Data.open-solver(); } }
+                    }
+                }
             }
         }
-    }
-
-    // the selection ring glides from slot to slot (clipped to the scroll area)
-    if Data.view == 0 && Data.ring-on: Rectangle {
-        x: Data.clip-x;
-        y: Data.clip-y;
-        width: Data.clip-w;
-        height: Data.clip-h;
-        clip: true;
         Rectangle {
-            x: Data.ring-x - Data.clip-x - 5px;
-            y: Data.ring-y - Data.clip-y - 5px;
-            width: Data.ring-w + 10px;
-            height: Data.ring-h + 10px;
-            border-radius: 11px;
-            border-width: 2px;
-            border-color: Theme.accent;
-            animate x, y, width, height { duration: Data.ring-anim ? Motion.med : 0ms; easing: Ease.spring; }
-            // soft halo
-            Rectangle {
-                x: -4px;
-                y: -4px;
-                width: parent.width + 8px;
-                height: parent.height + 8px;
-                border-radius: 15px;
-                border-width: 4px;
-                border-color: #34d39924;
-            }
+            x: 12px;
+            y: 64px;
+            width: root.width - 24px;
+            height: root.height - 76px;
+            Screen { on: Data.view == 0; CalculatorView { live: Data.view == 0; } }
+            Screen { on: Data.view == 4; RangesView { live: Data.view == 4; } }
+            Screen { on: Data.view == 1; EquityTrainerView { live: Data.view == 1; } }
+            Screen { on: Data.view == 2; StackOffTrainerView { live: Data.view == 2; } }
+            Screen { on: Data.view == 3; SettingsView { } }
         }
     }
 
     // cards in flight between the deck and their slots
-    for f in Data.flights: PlayingCard {
-        card: f.card;
-        x: f.x;
-        y: f.y;
-        width: f.w;
-        height: f.h;
-        compact: f.w < 41px;
-        drop-shadow-blur: 22px;
-        drop-shadow-offset-y: 10px;
-    }
+    for f in Data.flights: PlayingCard { card: f.card; x: f.x; y: f.y; width: f.w; height: f.h; }
 
-    if Data.an-open: AnalysisModal { width: root.width; height: root.height; }
     if Data.ranges-open: RangesModal { width: root.width; height: root.height; }
     if Data.types-open: TypesModal { width: root.width; height: root.height; }
 
     // toasts, bottom right
     VerticalLayout {
-        x: root.width - 380px;
+        x: root.width - 440px;
         y: 0;
-        width: 358px;
-        height: root.height - 22px;
+        width: 420px;
+        height: root.height - 74px;
         spacing: 8px;
         alignment: end;
         for t in Data.toasts: HorizontalLayout {
             alignment: end;
             FadeIn {
-                rise: 14px;
                 Rectangle {
-                    border-radius: 12px;
-                    background: #1e2b25;
-                    border-width: 1px;
-                    border-color: t.kind == 1 ? #34d39959 : t.kind == 2 ? #f8717166 : Theme.line2;
-                    drop-shadow-blur: 30px;
-                    drop-shadow-color: #000000d0;
+                    border-radius: 18px;
+                    background: Theme.sheet;
                     HorizontalLayout {
-                        padding: 10px;
-                        padding-left: 14px;
-                        padding-right: 14px;
-                        Text { accessible-live-region: polite; text: t.text; color: t.kind == 2 ? #fecaca : Theme.text; font-size: 12.5px; font-weight: 600; }
+                        padding: 9px;
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        Text { accessible-live-region: polite; text: t.text; color: t.kind == 2 ? #a32a1c : Theme.ink; font-size: 14px; }
                     }
                 }
             }
