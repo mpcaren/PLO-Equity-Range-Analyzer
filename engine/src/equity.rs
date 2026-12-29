@@ -22,8 +22,9 @@ use crate::{par_each, take_card, Base, Engine, Error, Progress, RankKey, RankLis
 /// hands get dealt in at all: a band of the preflop table, and a
 /// starting-hand type. `chain` then keeps a band of what is left on each
 /// earlier street (flop, then turn), and `lo..hi` a band on the current
-/// board, each time ranked against the other survivors. `made` finally
-/// keeps only hands of a type on the current board.
+/// board, each time ranked against the other survivors. `made` then keeps
+/// only hands of a type on the current board, and `streets` those that also
+/// pass the filters of each street dealt so far.
 ///
 /// With no board, `lo..hi` is a band of the preflop table; `pre` narrows
 /// the same table and `chain` and `made` do not apply.
@@ -35,12 +36,35 @@ pub struct RangeSpec {
     pub pre: Option<(f64, f64)>,
     pub start: Option<HandExpr>,
     pub made: Option<HandExpr>,
+    pub streets: Vec<StreetFilter>,
+}
+
+/// What a range keeps on one street, whatever the later cards. It applies
+/// once the board has that many cards (both boards, if there are two).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreetFilter {
+    /// cards on the board then: 0 (preflop), 3, 4 or 5
+    pub cards: usize,
+    /// the hundredths of all hands that stay, ranked on that street: bit 0
+    /// is the weakest 1%, bit 99 the strongest
+    pub cells: Option<u128>,
+    /// a hand type on that street's board
+    pub made: Option<HandExpr>,
+}
+
+/// every bit of [`StreetFilter::cells`]
+pub const ALL_CELLS: u128 = (1 << 100) - 1;
+
+/// the hundredth a place in a ranking of `n` hands falls in
+#[inline]
+pub(crate) fn cell_of(place: u32, n: u32) -> usize {
+    (place as u64 * 100 / n as u64) as usize
 }
 
 impl RangeSpec {
     /// a plain percentile band
     pub fn band(lo: f64, hi: f64) -> RangeSpec {
-        RangeSpec { lo, hi, chain: vec![], pre: None, start: None, made: None }
+        RangeSpec { lo, hi, chain: vec![], pre: None, start: None, made: None, streets: vec![] }
     }
 
     fn base(&self) -> Base {
@@ -80,8 +104,9 @@ pub struct EquityResult {
 }
 
 /// what a filtered hand list depends on: the ranking (None = the preflop
-/// table), its band, and the preflop / starting / board filters
-pub(crate) type ListKey = (Option<RankKey>, (f64, f64), Base, Option<HandExpr>, Vec<Vec<usize>>);
+/// table), its band, the preflop / starting / board filters, the boards,
+/// and the filters by street
+pub(crate) type ListKey = (Option<RankKey>, (f64, f64), Base, Option<HandExpr>, Vec<Vec<usize>>, Vec<StreetFilter>);
 
 /// the hands of a range, weakest first
 #[derive(Clone)]
@@ -717,6 +742,11 @@ impl Setup<'_> {
     /// Player `p`'s equity on the calling thread: exact if everything else
     /// is known and there are at most `trials` runouts, else simulated.
     pub fn equity_of(&self, p: usize, trials: u64, seed: u64, cancel: &AtomicBool) -> Result<f64> {
+        Ok(self.equities(trials, seed, cancel)?[p])
+    }
+
+    /// the same for everyone
+    pub fn equities(&self, trials: u64, seed: u64, cancel: &AtomicBool) -> Result<[f64; MAX_PLAYERS]> {
         let (need, need2) = self.runouts();
         let n = self.avail.len();
         let combos = choose64(n as i64, need as i64) * choose64((n - need) as i64, need2 as i64);
@@ -732,7 +762,8 @@ impl Setup<'_> {
         if w.failed {
             return Err(Error::Range);
         }
-        Ok(w.sum[p] as f64 / (if self.db { SHARE_U2 } else { SHARE_U1 } as f64 * w.trials as f64))
+        let unit = if self.db { SHARE_U2 } else { SHARE_U1 } as f64 * w.trials as f64;
+        Ok(std::array::from_fn(|p| if p < self.np { w.sum[p] as f64 / unit } else { 0.0 }))
     }
 }
 
@@ -790,7 +821,7 @@ impl Engine {
                 }
                 Player::Random => {}
                 Player::Range(r) => {
-                    if r.hi.min(100.0) <= r.lo.max(0.0) || r.chain.len() > crate::CHAIN_MAX {
+                    if r.hi.min(100.0) <= r.lo.max(0.0) || r.chain.len() > crate::CHAIN_MAX || r.streets.iter().any(|s| !matches!(s.cards, 0 | 3 | 4 | 5)) {
                         return Err(Error::Arg);
                     }
                     prep.ptype[p] = PType::Range;
@@ -815,7 +846,7 @@ impl Engine {
     /// first. Percentiles come from the preflop table with no board, else
     /// from the board ranking, built on demand; a double board needs both
     /// boards ranked, or neither.
-    fn range_hands(&mut self, r: &RangeSpec, board: &[usize], board2: Option<&[usize]>, progress: Progress) -> Result<HandList> {
+    pub(crate) fn range_hands(&mut self, r: &RangeSpec, board: &[usize], board2: Option<&[usize]>, progress: Progress) -> Result<HandList> {
         let (lo, hi) = (r.lo.max(0.0), r.hi.min(100.0));
         let base = r.base();
         let runouts = self.flop_runouts.max(1);
@@ -836,7 +867,10 @@ impl Engine {
         // with no board the preflop filters are applied here; with one they
         // already shaped the ranking and only the board filter is left
         let made = r.made.as_ref().filter(|_| key.is_some());
-        if made.is_none() && (key.is_some() || r.pre.is_none() && r.start.is_none()) {
+        let dealt = board2.map_or(board.len(), |b2| board.len().min(b2.len()));
+        let streets: Vec<StreetFilter> =
+            r.streets.iter().filter(|s| s.cards <= dealt && (s.cells.is_some_and(|c| c & ALL_CELLS != ALL_CELLS) || s.cards > 0 && s.made.is_some())).cloned().collect();
+        if made.is_none() && streets.is_empty() && (key.is_some() || r.pre.is_none() && r.start.is_none()) {
             return Ok(HandList::Slice(list, i0 as usize, i1 as usize));
         }
 
@@ -845,7 +879,7 @@ impl Engine {
             (_, None) => vec![board.to_vec()],
             (_, Some(b2)) => vec![board.to_vec(), b2.to_vec()],
         };
-        let lk: ListKey = (key, (lo, hi), base, made.cloned(), boards);
+        let lk: ListKey = (key, (lo, hi), base, made.cloned(), boards, streets);
         if let Some(i) = self.filtered.iter().position(|(k, _)| *k == lk) {
             let hit = self.filtered.remove(i);
             let v = hit.1.clone();
@@ -853,20 +887,36 @@ impl Engine {
             return Ok(v);
         }
         let ctx: Vec<BoardCtx> = lk.4.iter().map(|b| BoardCtx::new(b)).collect();
+        let mut by_street = Vec::with_capacity(lk.5.len());
+        for s in &lk.5 {
+            let cells = match s.cells {
+                Some(c) => Some((self.street_ranking(s.cards, board, board2, progress)?, c)),
+                None => None,
+            };
+            let ctx: Vec<BoardCtx> = if s.cards == 0 { vec![] } else { lk.4.iter().map(|b| BoardCtx::new(&b[..s.cards])).collect() };
+            by_street.push((cells, ctx, s.made.as_ref().filter(|_| s.cards > 0)));
+        }
+        let t = tables();
         let slice = &list.cards[i0 as usize..i1 as usize];
         let mut keep = vec![false; slice.len()];
         par_each(&mut keep, self.threads, &|i, k: &mut bool| {
             let h = &slice[i];
-            *k = match &lk.3 {
-                Some(x) => ctx.iter().any(|b| x.matches_on(h, b)),
-                None => {
+            *k = match (&lk.0, &lk.3) {
+                (Some(_), Some(x)) => ctx.iter().any(|b| x.matches_on(h, b)),
+                (Some(_), None) => true,
+                (None, _) => {
                     r.start.as_ref().is_none_or(|x| x.matches_hole(h))
                         && r.pre.is_none_or(|(a, b)| {
                             let pct = ((i0 as usize + i) as f64 + 0.5) * 100.0 / n as f64;
                             pct >= a && pct < b
                         })
                 }
-            };
+            } && by_street.iter().all(|(cells, ctx, made)| {
+                cells.as_ref().is_none_or(|(l, keep)| {
+                    let place = l.of_colex[t.colex5(h.map(|x| x as usize)) as usize];
+                    place != crate::INVALID && keep >> cell_of(place, l.len()) & 1 == 1
+                }) && made.is_none_or(|x| ctx.iter().any(|b| x.matches_on(h, b)))
+            });
         });
         let picked: Vec<[u8; 5]> = slice.iter().zip(&keep).filter(|(_, &k)| k).map(|(h, _)| *h).collect();
         if picked.is_empty() {
@@ -878,6 +928,21 @@ impl Engine {
         }
         self.filtered.push((lk, v.clone()));
         Ok(v)
+    }
+
+    /// all hands ranked on a street (`cards` on the board, 0 = preflop) of
+    /// these boards; with two boards, on both together
+    pub(crate) fn street_ranking(&mut self, cards: usize, board: &[usize], board2: Option<&[usize]>, progress: Progress) -> Result<Arc<RankList>> {
+        if cards == 0 {
+            return self.preflop.clone().ok_or(Error::Ranks);
+        }
+        let runouts = self.flop_runouts.max(1);
+        let key = match (board.get(..cards), board2.map(|b| b.get(..cards))) {
+            (Some(b), None) => RankKey::new(&[b], runouts, Base::default()),
+            (Some(b), Some(Some(b2))) => RankKey::new(&[b, b2], runouts, Base::default()),
+            _ => return Err(Error::Board),
+        };
+        self.rank(&key, progress)
     }
 
     /// the ranking behind a range on one board, before its band and board

@@ -551,6 +551,81 @@ fn test_board(t: &Test, h: &Hand, b: &BoardCtx) -> bool {
     }
 }
 
+const RANK_WORDS: [&str; 13] = ["Twos", "Threes", "Fours", "Fives", "Sixes", "Sevens", "Eights", "Nines", "Tens", "Jacks", "Queens", "Kings", "Aces"];
+
+/// A short name for a hand, as a player would call it: "Aces, double-suited"
+/// without a board, "Top set with a flush draw" on one.
+pub fn describe(cards: &[u8; 5], board: Option<&BoardCtx>) -> String {
+    use Test::*;
+    let h = Hand::new(cards);
+    let is = |t: Test| test(&t, &h, board);
+    let Some(b) = board else {
+        let pairs: Vec<usize> = (0..13).rev().filter(|&r| h.counts[r] >= 2).collect();
+        let name = match pairs[..] {
+            _ if is(Rundown) => "Rundown".into(),
+            [r] if h.counts[r] >= 3 => format!("Three {}", RANK_WORDS[r].to_lowercase()),
+            [r] => RANK_WORDS[r].to_string(),
+            [r, q, ..] => format!("{} and {}", RANK_WORDS[r], RANK_WORDS[q].to_lowercase()),
+            [] if is(Broadway) => "Broadway cards".into(),
+            [] if is(Run4) => "Four in a row".into(),
+            [] => {
+                let top = 15 - h.ranks.leading_zeros() as usize;
+                ["Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Jack", "Queen", "King", "Ace"][top].to_string() + "-high"
+            }
+        };
+        return name + if is(DoubleSuited) { ", double-suited" } else if is(SingleSuited) { ", suited" } else { "" };
+    };
+    let nuts = is(Nuts);
+    let mut made = match b.value(&h) >> 24 {
+        8 => "Straight flush",
+        7 => "Quads",
+        6 => "Full house",
+        5 if nuts => "Nut flush",
+        5 => "Flush",
+        4 if nuts => "Nut straight",
+        4 => "Straight",
+        3 if is(Set) => match (0..13).rev().filter(|&r| b.counts[r] > 0).position(|r| h.counts[r] >= 2) {
+            Some(0) => "Top set",
+            Some(1) => "Middle set",
+            _ => "Set",
+        },
+        3 => "Trips",
+        2 if is(TopTwo) => "Top two pair",
+        2 => "Two pair",
+        1 if is(OverPair) => "Overpair",
+        1 if is(TopPair) => "Top pair",
+        1 => "Pair",
+        _ => "",
+    }
+    .to_string();
+    let mut draws = Vec::new();
+    if is(NutFlushDraw) {
+        draws.push("nut flush draw");
+    } else if is(FlushDraw) {
+        draws.push("flush draw");
+    }
+    match b.straight_outs(&h) {
+        _ if b.value(&h) >> 24 >= 5 => {} // already better than a straight
+        9.. => draws.push("wrap"),
+        8 => draws.push("straight draw"),
+        1.. if draws.is_empty() => draws.push("gutshot"),
+        _ => {}
+    }
+    let draws = draws.join(" and a ");
+    if made.is_empty() {
+        if draws.is_empty() {
+            return "No pair".into();
+        }
+        return draws[..1].to_uppercase() + &draws[1..];
+    }
+    // draws are beside the point with a full house or better
+    if !draws.is_empty() && b.value(&h) >> 24 < 6 {
+        made += " with a ";
+        made += &draws;
+    }
+    made
+}
+
 impl std::fmt::Debug for BoardCtx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "BoardCtx(ranks {:013b})", self.ranks)
@@ -686,6 +761,39 @@ mod tests {
         assert!(err("xx", Scope::Start).contains("not a hand type"));
         assert!(err(&"(".repeat(100), Scope::Start).contains("nested"));
         assert_eq!(HandExpr::parse("  ", Scope::Start), Ok(None));
+    }
+
+    #[test]
+    fn names() {
+        let mut wrong = Vec::new();
+        for (h, b, want) in [
+            ("AhAdKcKd7c", "", "Aces and kings, double-suited"),
+            ("AhAsKc9d7c", "", "Aces, suited"),
+            ("AhAsKc9d7d", "", "Aces, suited"),
+            ("9s8h7d6h5c", "", "Rundown, suited"),
+            ("8h8d8c2d2s", "", "Eights and twos, suited"),
+            ("8h8d8c3s2h", "", "Three eights, suited"),
+            ("Kh9d8c3s2h", "", "King-high, suited"),
+            ("QsQdTh9h8d", "QhJh4s", "Top set with a flush draw and a wrap"),
+            ("JsJcAcTd3s", "QhJh4s", "Middle set with a gutshot"),
+            ("AhAdKhTc9c", "QhJh4s", "Overpair with a nut flush draw and a wrap"),
+            ("KhQsJc3s9d", "Th9s4c", "Pair with a wrap"),
+            ("2h2s3c3sKd", "Th9s4c", "Pair"),
+            ("7h8s2c3sKd", "ThQs4c", "No pair"),
+            ("Kd9c2d3s4h", "QsJdTh", "Straight"),
+            ("AdKd4c2d3s", "QsJdTd", "Nut straight with a nut flush draw"),
+            ("AdKd5c5d3s", "QdJd4d", "Nut flush"),
+            ("QsKdJd5c3s", "QdQc4d", "Trips with a flush draw"),
+            ("4sQh5c5d3s", "QdQc4d", "Full house"),
+        ] {
+            let b = parse_cards(b, 5).unwrap();
+            let ctx = (!b.is_empty()).then(|| BoardCtx::new(&b));
+            let got = describe(&hand(h), ctx.as_ref());
+            if got != want {
+                wrong.push(format!("{h}: {got}, not {want}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// every term in the help text parses

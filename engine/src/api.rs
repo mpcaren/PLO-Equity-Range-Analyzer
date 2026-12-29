@@ -24,6 +24,13 @@
 //! /api/distribution  players=..&board=..&board2=..&double=0/1&dead=..
 //!                    &hands=N&trials=N&seed=N
 //!                    -> how each player's equity spreads over their hands
+//! /api/runouts       players=..&board=FLOP&dead=..&trials=N&seed=N
+//!                    -> equities by the ranks of the turn and river
+//! /api/rangegrid     range=SPEC&board=..&board2=..&dead=..&street=0|3|4|5
+//!                    &types=T;T;..&hands=N&seed=N
+//!                    -> hands of the range in each hundredth of all hands
+//!                       on that street, how many have each type there, and
+//!                       some of the hands
 //! ```
 //!
 //! - Filters around a band: `[60-100;AA:ds]40-100{set,nfd}` is a range
@@ -31,6 +38,12 @@
 //!   top 60% of those on this board, then only sets and nut flush draws.
 //!   Either half of the bracket may be left out: `[60-100]..`, `[;AA:ds]..`.
 //!   See [`crate::handtypes`] for the hand types.
+//! - Filters of a street that stay whatever comes later, at the end:
+//!   `0-100{set}/pre 0-10+60-100/flop 40-100 {fd,wrap}` keeps the hands
+//!   that were in the bottom 10% or top 40% of all hands preflop and in the
+//!   top 60% on the flop with a flush draw or a wrap, and have a set now.
+//!   Bands here are of all hands, not of those left in the range.
+//! - `/api/rangegrid` says how a range is spread over all hands of a street.
 //! - `runouts=N` ranks flops over N runouts (1176 = all of them, exact).
 //! - `/api/sprquiz` takes `pre=lo-hi`, the preflop band everyone plays.
 
@@ -39,7 +52,7 @@ use std::fmt::Write as _;
 use crate::cards::{card_str, cards_str, hand_str_sorted, CATEGORY_NAMES};
 use crate::handtypes::{HandExpr, Scope};
 use crate::rng::splitmix64;
-use crate::{spr, Engine, Error, Player, RangeSpec, CHAIN_MAX, FLOP_RUNOUTS, MAX_PLAYERS};
+use crate::{spr, Engine, Error, Player, RangeSpec, StreetFilter, ALL_CELLS, CHAIN_MAX, FLOP_RUNOUTS, MAX_PLAYERS};
 
 /// progress for slow steps: (what, done, total)
 pub type ApiProgress<'a> = &'a mut dyn FnMut(&str, u32, u32);
@@ -69,6 +82,8 @@ pub fn call(engine: &mut Engine, presets: &Presets, endpoint: &str, query: &str,
         "/api/sprquiz" => api_sprquiz(engine, query, progress),
         "/api/nextcard" => api_nextcard(engine, query, progress),
         "/api/distribution" => api_distribution(engine, query, progress),
+        "/api/runouts" => api_runouts(engine, query, progress),
+        "/api/rangegrid" => api_rangegrid(engine, query, progress),
         "/api/status" => Ok(api_status(engine, presets)),
         _ => return Ok((404, r#"{"error":"no such api"}"#.into())),
     };
@@ -178,8 +193,70 @@ fn parse_band(s: &str) -> Option<(f64, f64)> {
     Some((lo, hi))
 }
 
+/// `0-10+60-100` as hundredths of all hands; ends must be whole percents
+pub fn parse_cells(s: &str) -> Option<u128> {
+    let mut m = 0u128;
+    for part in s.split('+') {
+        let (lo, hi) = parse_band(part.trim())?;
+        if lo.fract() != 0.0 || hi.fract() != 0.0 {
+            return None;
+        }
+        m |= ALL_CELLS >> (100 - (hi - lo) as u32) << lo as u32;
+    }
+    Some(m)
+}
+
+/// the text [`parse_cells`] reads; `none` if nothing is left
+pub fn cells_str(m: u128) -> String {
+    let on = |i: u32| i < 100 && m >> i & 1 == 1;
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < 100 {
+        if on(i) {
+            let from = i;
+            while on(i) {
+                i += 1;
+            }
+            v.push(format!("{from}-{i}"));
+        }
+        i += 1;
+    }
+    if v.is_empty() { "none".into() } else { v.join("+") }
+}
+
+fn parse_street(s: &str) -> Result<StreetFilter, String> {
+    let bad = || format!("“/{}” is not a street filter; write for example “/flop 40-100 {{set}}”", s.trim());
+    let s = s.trim();
+    let name = s.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(s.len());
+    let cards = match s[..name].to_ascii_lowercase().as_str() {
+        "pre" | "preflop" => 0,
+        "flop" => 3,
+        "turn" => 4,
+        "river" => 5,
+        _ => return Err(bad()),
+    };
+    let rest = s[name..].trim();
+    let (cells, made) = match rest.split_once('{') {
+        Some((c, m)) => (c.trim(), HandExpr::parse(m.trim_end().strip_suffix('}').ok_or_else(bad)?, Scope::Board)?),
+        None => (rest, None),
+    };
+    if cards == 0 && made.is_some() {
+        return Err("hand types on a board cannot filter hands before the flop".into());
+    }
+    let cells = match cells {
+        "" => None,
+        "none" => Some(0),
+        c => Some(parse_cells(c).ok_or_else(bad)?),
+    };
+    if cells.is_none() && made.is_none() {
+        return Err(bad());
+    }
+    Ok(StreetFilter { cards, cells, made })
+}
+
 /// player spec: five cards, `random` / `*`, or a range
-/// `[pre;start]lo-hi[>lo-hi..]{made}` (see the module docs)
+/// `[pre;start]lo-hi[>lo-hi..]{made}/street cells {made}..` (see the module
+/// docs)
 pub fn parse_player(s: &str) -> Option<Player> {
     parse_player_spec(s).ok()
 }
@@ -196,8 +273,10 @@ pub fn parse_player_spec(s: &str) -> Result<Player, String> {
         return Ok(Player::Fixed(c.try_into().map_err(|_| bad())?));
     }
     let (mut pre, mut start) = (None, None);
-    let mut rest = s;
-    if let Some(r) = s.strip_prefix('[') {
+    let mut parts = s.split('/');
+    let mut rest = parts.next().unwrap_or("").trim();
+    let streets = parts.map(parse_street).collect::<Result<Vec<_>, _>>()?;
+    if let Some(r) = rest.strip_prefix('[') {
         let (inner, tail) = r.split_once(']').ok_or_else(bad)?;
         let (band, expr) = inner.split_once(';').unwrap_or((inner, ""));
         if !band.trim().is_empty() {
@@ -216,7 +295,7 @@ pub fn parse_player_spec(s: &str) -> Result<Player, String> {
         return Err(bad());
     }
     let (&(lo, hi), chain) = bands.split_last().ok_or_else(bad)?;
-    Ok(Player::Range(RangeSpec { lo, hi, chain: chain.to_vec(), pre, start, made }))
+    Ok(Player::Range(RangeSpec { lo, hi, chain: chain.to_vec(), pre, start, made, streets }))
 }
 
 /// split a list of player specs at commas outside brackets and braces
@@ -423,6 +502,20 @@ fn api_nextcard(e: &mut Engine, q: &str, progress: ApiProgress) -> R {
     Ok(format!("{{\"exact\":{exact},\"cards\":[{}]}}", cards.join(",")))
 }
 
+/// 13 x 13 cells, deuces first; see [`Engine::runouts`]
+fn api_runouts(e: &mut Engine, q: &str, progress: ApiProgress) -> R {
+    let players = players_param(q)?;
+    let board = cards_param(q, "board", 5)?;
+    let dead = cards_param(q, "dead", 40)?;
+    if board.len() != 3 {
+        return Err(ApiErr::Msg("runouts need a flop"));
+    }
+    let trials = qnum(q, "trials", 2_000_000.0) as u64;
+    let v = e.runouts(&players, &board, &dead, trials, seed_param(q), &mut |d, t| progress("turns and rivers", d, t))?;
+    let cells: Vec<String> = v.iter().map(|c| c.as_ref().map_or("null".into(), |c| arr(c, 100.0))).collect();
+    Ok(format!("{{\"cells\":[{}]}}", cells.join(",")))
+}
+
 /// curves have 101 points: equity at 0%, 1%, .. 100% of the way down from
 /// the best hand; `shares` is the part of the hands with at least 80%,
 /// 60-80%, 40-60%, 20-40% and under 20% equity
@@ -452,6 +545,39 @@ fn api_distribution(e: &mut Engine, q: &str, progress: ApiProgress) -> R {
         })
         .collect();
     Ok(format!("{{\"players\":[{}]}}", rows.join(",")))
+}
+
+/// `all` and `in` have 100 numbers, weakest hands first. `types` counts the
+/// range's hands with each of the types asked about, on that street, and
+/// `several` those with more than one. `dealt` is the range before the
+/// flop: what its preflop filters let in.
+fn api_rangegrid(e: &mut Engine, q: &str, progress: ApiProgress) -> R {
+    let spec = qget(q, "range").unwrap_or_default();
+    let Player::Range(r) = parse_player_spec(&spec).map_err(ApiErr::Text)? else { return Err(ApiErr::Msg("a range is needed")) };
+    let board = cards_param(q, "board", 5)?;
+    let board2 = cards_param(q, "board2", 5)?;
+    let dead = cards_param(q, "dead", 40)?;
+    let dbl = qnum(q, "double", 0.0) as i64 != 0 || !board2.is_empty();
+    let street = qnum(q, "street", board.len() as f64) as usize;
+    let types = qget(q, "types").unwrap_or_default();
+    let types: Vec<HandExpr> = types
+        .split(';')
+        .filter_map(|t| HandExpr::parse(t, if street == 0 { Scope::Start } else { Scope::Board }).transpose())
+        .collect::<Result<_, _>>()
+        .map_err(ApiErr::Text)?;
+    let hands = (qnum(q, "hands", 6.0) as usize).min(100);
+    let g = e.range_grid(&r, &board, dbl.then_some(&board2[..]), &dead, street, &types, hands, seed_param(q), &mut |d, t| progress(street_label(street), d, t))?;
+    let ints = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let sample: Vec<String> = g.sample.iter().map(|h| format!("\"{}\"", hand5(&h.map(|c| c as usize)))).collect();
+    Ok(format!(
+        "{{\"all\":[{}],\"in\":[{}],\"dealt\":{},\"types\":[{}],\"several\":{},\"sample\":[{}]}}",
+        ints(&g.all),
+        ints(&g.inside),
+        g.dealt,
+        ints(&g.types),
+        g.several,
+        sample.join(",")
+    ))
 }
 
 fn api_lookup(e: &mut Engine, q: &str, progress: ApiProgress) -> R {

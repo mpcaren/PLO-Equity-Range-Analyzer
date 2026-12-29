@@ -7,7 +7,7 @@ use plo5::api::{self, Presets};
 use plo5::cards::parse_cards;
 use plo5::eval::tables;
 use plo5::handtypes::{BoardCtx, HandExpr, Scope};
-use plo5::{Engine, Error, Player, RangeSpec};
+use plo5::{Engine, Error, Player, RangeSpec, ALL_CELLS};
 
 fn hand(s: &str) -> [usize; 5] {
     parse_cards(s, 5).unwrap().try_into().unwrap()
@@ -439,6 +439,109 @@ fn distributions_average_to_the_equity() {
     assert!(d[1].equities.iter().all(|&x| x == 0.0 || x == 0.5 || x == 1.0));
     let all: f64 = [(0.8, 2.0), (0.6, 0.8), (0.4, 0.6), (0.2, 0.4), (-1.0, 0.2)].iter().map(|&(a, b)| d[1].share(a, b)).sum();
     assert!((all - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn street_filters() {
+    assert_eq!(api::parse_cells("0-10+90-100"), Some(0x3FF | 0x3FF << 90));
+    assert_eq!(api::parse_cells("0-100"), Some(ALL_CELLS));
+    for bad in ["", "0-0", "5-3", "0-101", "1.5-3", "0-1+"] {
+        assert_eq!(api::parse_cells(bad), None, "{bad}");
+    }
+    for s in ["0-10+90-100", "0-100", "7-8", "none"] {
+        let m = if s == "none" { 0 } else { api::parse_cells(s).unwrap() };
+        assert_eq!(api::cells_str(m), s);
+    }
+    let Player::Range(r) = range("0-100{set}/pre 0-10+60-100/flop 40-100 {fd, wrap}/turn{2p+}") else { panic!() };
+    assert_eq!(r.made.unwrap().text(), "set");
+    assert_eq!(r.streets.iter().map(|s| (s.cards, s.cells.is_some(), s.made.is_some())).collect::<Vec<_>>(), [(0, true, false), (3, true, true), (4, false, true)]);
+    for bad in ["0-100/", "0-100/flop", "0-100/tern 0-5", "0-100/flop 0-5{set", "0-100/pre 0-5{set}", "0-100/flop 5-0"] {
+        assert!(api::parse_player_spec(bad).is_err(), "{bad}");
+    }
+}
+
+/// painted squares are parts of all hands, and a street's filters stay on
+/// when more cards come
+#[test]
+fn range_grid() {
+    let mut e = Engine::new(4);
+    let grid = |e: &mut Engine, s: &str, board: &str, street: usize, types: &[&str]| {
+        let Player::Range(r) = range(s) else { panic!() };
+        let types: Vec<_> = types.iter().map(|t| HandExpr::parse(t, Scope::Board).unwrap().unwrap()).collect();
+        e.range_grid(&r, &ids(board), None, &ids("As"), street, &types, 6, 1, &mut |_, _| {}).unwrap()
+    };
+    let (flop, turn) = ("QhJc2s", "QhJc2s8d");
+    // C(48,5) hands miss the flop and the dead card
+    let g = grid(&mut e, "0-100", flop, 3, &["set", "2p+", "set,2p+"]);
+    assert_eq!(g.all.iter().sum::<u32>(), 1_712_304);
+    assert_eq!((&g.all, g.dealt), (&g.inside, 1_712_304));
+    assert!(g.types[0] < g.types[1] && g.types[1] == g.types[2] && g.several == g.types[1], "{:?} {}", g.types, g.several);
+    assert_eq!(g.sample.len(), 6);
+
+    let g = grid(&mut e, "0-100/flop 10-20+99-100", flop, 3, &[]);
+    for i in 0..100 {
+        let want = if (10..20).contains(&i) || i == 99 { g.all[i] } else { 0 };
+        assert_eq!(g.inside[i], want, "{i}");
+    }
+    let on_flop: u32 = g.inside.iter().sum();
+    // the same hands on the turn, less those with the turn card
+    let t = grid(&mut e, "0-100/flop 10-20+99-100", turn, 4, &[]);
+    let on_turn: u32 = t.inside.iter().sum();
+    assert!(on_turn < on_flop && on_turn > on_flop * 8 / 10, "{on_turn} of {on_flop}");
+    assert!(t.inside.iter().filter(|&&n| n > 0).count() > 11, "spread out by the turn");
+    let back = grid(&mut e, "0-100/flop 10-20+99-100", turn, 3, &[]);
+    assert!(back.inside.iter().enumerate().all(|(i, &n)| (n > 0) == ((10..20).contains(&i) || i == 99)));
+    // a filter of a street not dealt yet waits
+    let w = grid(&mut e, "0-100/turn 0-1", flop, 3, &[]);
+    assert_eq!(w.inside, w.all);
+    // hand types by street, and nothing left
+    let m = grid(&mut e, "0-100/flop{set}", turn, 3, &["set"]);
+    assert_eq!(m.types[0], m.inside.iter().sum::<u32>());
+    let z = grid(&mut e, "0-100/flop none", flop, 3, &[]);
+    assert_eq!((z.inside.iter().sum::<u32>(), z.sample.len()), (0, 0));
+
+    // and an equity run deals from them
+    let p = [Player::Random, range("0-100/flop 99-100"), range("0-100/flop 0-1")];
+    let r = e.equity(&p, &ids(flop), None, &[], 40_000, 0, 3).unwrap();
+    assert!(r.equity[1] > 0.6 && r.equity[2] < 0.1, "{:?}", r.equity);
+    assert_eq!(e.equity(&[Player::Random, range("0-100/flop none")], &ids(flop), None, &[], 100, 0, 1).unwrap_err(), Error::NoHands);
+
+    let p = Presets::default();
+    let q = "range=0-100/flop+99-100&board=QhJc2s&street=3&types=set;fd&hands=2&seed=4";
+    let (st, b) = api::call(&mut e, &p, "/api/rangegrid", &q.replace("+", "%20"), &mut |_, _, _| {}).unwrap();
+    assert_eq!(st, 200, "{b}");
+    assert!(b.contains("\"several\":") && b.contains("\"sample\":[\""), "{b}");
+    assert_eq!(api::call(&mut e, &p, "/api/rangegrid", "range=0-100&street=0", &mut |_, _, _| {}).unwrap().0, 400);
+}
+
+/// the table of runouts averages to the equity on the flop
+#[test]
+fn runouts_by_rank() {
+    let mut e = Engine::new(4);
+    let flop = ids("QhJc2s");
+    let mean = |e: &mut Engine, p: &[Player], used: &str| {
+        let cells = e.runouts(p, &flop, &[], 2_000_000, 1, &mut |_, _| {}).unwrap();
+        // weigh each cell by its number of runouts
+        let left: Vec<usize> = (0..52).filter(|c| !ids(used).contains(c) && !flop.contains(c)).collect();
+        let (mut sum, mut n) = (0.0, 0.0);
+        for (i, &a) in left.iter().enumerate() {
+            for &b in &left[i + 1..] {
+                let (lo, hi) = (a / 4, b / 4);
+                sum += cells[if a % 4 == b % 4 { 13 * hi + lo } else { 13 * lo + hi }].as_ref().unwrap()[0];
+                n += 1.0;
+            }
+        }
+        sum / n
+    };
+    let p = [Player::Fixed(hand("AhAdKcKd7c")), Player::Fixed(hand("9s8s7d6h5c"))];
+    let want = e.equity(&p, &flop, None, &[], 1, 1_000_000, 1).unwrap().equity[0];
+    assert!((mean(&mut e, &p, "AhAdKcKd7c9s8s7d6h5c") - want).abs() < 1e-9);
+    let p = [Player::Fixed(hand("AhAdKcKd7c")), range("0-100{set}")];
+    let want = e.equity(&p, &flop, None, &[], 1_000_000, 0, 1).unwrap().equity[0];
+    let got = mean(&mut e, &p, "AhAdKcKd7c");
+    // close, not equal: cards a set holds come less often than the others
+    assert!((got - want).abs() < 0.03, "{got} {want}");
+    assert_eq!(e.runouts(&p, &ids("QhJc2s3s"), &[], 1, 1, &mut |_, _| {}).unwrap_err(), Error::Board);
 }
 
 #[test]

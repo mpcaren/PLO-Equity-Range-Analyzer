@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use equity::{EquityResult, Player, RangeSpec};
+pub use equity::{EquityResult, Player, RangeSpec, StreetFilter, ALL_CELLS};
 use eval::{sort_small, tables, OHand, NRS};
 use handtypes::HandExpr;
 use rng::{splitmix64, Rng};
