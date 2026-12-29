@@ -121,6 +121,8 @@ struct Run {
     key: Option<String>,
     snapshot: Vec<(u32, Mode)>,
     calculating: bool,
+    /// what the running calculation is of
+    running: Option<String>,
     req: u64,
     error: Option<String>,
     progress: Option<(String, u32, u32)>,
@@ -523,7 +525,7 @@ impl App {
         let key = self.run_key();
         // only while the calculator is on screen: never hog the engine
         // behind a trainer (catch up happens on returning to the view)
-        if !self.state.settings.auto || !matches!(self.state.settings.view, 0 | 4) || key.is_none() || key == self.run.key {
+        if !self.state.settings.auto || !matches!(self.state.settings.view, 0 | 4) || key.is_none() || key == self.run.key || (self.run.calculating && key == self.run.running) {
             self.auto_timer.stop();
             return;
         }
@@ -536,6 +538,7 @@ impl App {
         self.run.req += 1;
         let req = self.run.req;
         self.run.calculating = true;
+        self.run.running = Some(query.clone());
         self.run.error = None;
         self.run.progress = None;
         let snapshot: Vec<(u32, Mode)> = self.calc.players.iter().map(|p| (p.id, p.mode)).collect();
