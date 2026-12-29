@@ -357,11 +357,12 @@ export component CalcButton inherits Rectangle {
     background: run ? Theme.raised : ta.has-hover && on ? Theme.accent-hi : Theme.accent;
     border-width: 1px;
     border-color: run ? Theme.accent : self.background;
-    clip: true;
     // how far it is
-    if root.run: Rectangle {
-        x: 0;
-        width: root.width * max(0, Data.progress);
+    if root.run && Data.progress >= 0: Rectangle {
+        x: 4px;
+        width: max(self.height, (root.width - 8px) * Data.progress);
+        height: root.height - 8px;
+        border-radius: self.height / 2;
         background: Theme.chosen;
         animate width { duration: Motion.fast; }
     }

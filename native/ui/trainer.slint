@@ -60,8 +60,8 @@ component HandPanel inherits Panel {
     in property <string> where;
     in property <bool> low;              // little room: smaller cards
     in property <string> lone: "Opponent";
-    property <length> opp-h: low && opps.length > 1 ? 22px : opps.length > 3 ? 26px : 38px;
-    spacing: low || opps.length > 3 ? 6px : 13px;
+    property <length> opp-h: low && opps.length > 4 ? 19px : low && opps.length > 1 ? 22px : opps.length > 3 ? 26px : 38px;
+    spacing: low ? 3px : opps.length > 3 ? 6px : 13px;
     for o[i] in opps: OppRow {
         card-h: root.opp-h;
         name: root.opps.length == 1 ? root.lone : "Opponent " + (i + 1);

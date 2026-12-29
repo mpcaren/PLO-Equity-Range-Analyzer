@@ -519,8 +519,8 @@ impl App {
             d.set_s_where(format!("Flop, pot {}, stacks {}", calc::fmt_num(f("pot")), calc::fmt_num((f("stack") * 10.0).round() / 10.0)).into());
             d.set_s_opp(
                 format!(
-                    "{}, all in with the best {:.0}% on this flop",
-                    if self.spr.pre < 100 { format!("Top {}% of hands", self.spr.pre) } else { "Any hand".into() },
+                    "{}, all in with the best {:.0}% here",
+                    if self.spr.pre < 100 { format!("Top {}%", self.spr.pre) } else { "Any hand".into() },
                     f("mdf"),
                 )
                 .into(),
